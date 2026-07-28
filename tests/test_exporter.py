@@ -1,0 +1,63 @@
+"""Regression tests for src/excel_exporter/exporter.py."""
+from pathlib import Path
+
+import openpyxl
+
+from src.excel_exporter.exporter import export_to_excel
+from src.ocr_engine.field_extractor import ExtractedInvoice, LineItem
+
+
+def _load(path):
+    return openpyxl.load_workbook(path)
+
+
+def test_amounts_written_as_numeric_cells(tmp_path):
+    inv = ExtractedInvoice(
+        source_file=Path("a.pdf"),
+        invoice_number="INV-1",
+        subtotal="1000.00", tax_amount="180.00", total_amount="1180.00",
+    )
+    out = export_to_excel([inv], output_path=tmp_path / "out.xlsx")
+    ws = _load(out)["Invoice Summary"]
+    headers = [c.value for c in ws[1]]
+    total_col = headers.index("Grand Total") + 1
+    cell = ws.cell(row=2, column=total_col)
+    assert isinstance(cell.value, (int, float))
+    assert cell.value == 1180.0
+
+
+def test_line_items_use_unified_schema_no_scatter(tmp_path):
+    # One invoice with canonical LineItem attrs, another whose extra_fields carry
+    # raw header synonyms. They must land in the SAME columns, not scatter.
+    inv1 = ExtractedInvoice(
+        source_file=Path("a.pdf"), invoice_number="A",
+        line_items=[LineItem(description="Widget", quantity="2", line_total="20.00")],
+    )
+    inv2 = ExtractedInvoice(
+        source_file=Path("b.pdf"), invoice_number="B",
+        line_items=[LineItem(
+            description="Gadget", quantity="1", line_total="10.00",
+            extra_fields={"Description": "Gadget", "Quantity": "1", "Line Total": "10.00"},
+        )],
+    )
+    out = export_to_excel([inv1, inv2], output_path=tmp_path / "out.xlsx")
+    ws = _load(out)["Line Items"]
+    headers = [c.value for c in ws[1]]
+    # No duplicate "Quantity"/"Qty" style scatter.
+    assert "Quantity" not in headers
+    assert headers.count("Qty") == 1
+    assert headers.count("Description") == 1
+
+
+def test_extra_column_order_is_deterministic(tmp_path):
+    invoices = [
+        ExtractedInvoice(source_file=Path(f"{i}.pdf"), invoice_number=str(i),
+                         extra_fields={"Alpha": "1", "Bravo": "2", "Charlie": "3"})
+        for i in range(3)
+    ]
+    orders = []
+    for run in range(3):
+        out = export_to_excel(invoices, output_path=tmp_path / f"out{run}.xlsx")
+        headers = [c.value for c in _load(out)["Invoice Summary"][1]]
+        orders.append([h for h in headers if h in ("Alpha", "Bravo", "Charlie")])
+    assert orders[0] == orders[1] == orders[2] == ["Alpha", "Bravo", "Charlie"]

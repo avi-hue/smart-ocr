@@ -9,6 +9,12 @@ import sys
 import random
 from pathlib import Path
 from collections import Counter
+
+# Make the project root importable regardless of the current working directory.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from tqdm import tqdm
 
 from src.pdf_processor.classifier import classify_pdf
@@ -17,13 +23,17 @@ from src.ocr_engine.field_extractor import extract_invoice_fields
 from src.utils.invoice_structures import ALL_FIELDS
 
 def main(sample_size=30):
-    data_dir = Path("data/samples/Pdf")
-    
+    # Resolve relative to the project root, not the CWD, and fall back to the
+    # samples root if no dedicated "Pdf" folder exists.
+    data_dir = PROJECT_ROOT / "data" / "samples" / "Pdf"
+    if not data_dir.exists():
+        data_dir = PROJECT_ROOT / "data" / "samples"
+
     if not data_dir.exists():
         print(f"Directory {data_dir} does not exist.")
         sys.exit(1)
         
-    all_pdfs = list(data_dir.glob("*.pdf"))
+    all_pdfs = sorted(data_dir.rglob("*.pdf"))
     if not all_pdfs:
         print(f"No PDFs found in {data_dir}")
         sys.exit(1)

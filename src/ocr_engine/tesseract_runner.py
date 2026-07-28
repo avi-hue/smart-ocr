@@ -40,10 +40,16 @@ def extract_text_from_image(image: Image.Image, lang: str = "eng") -> tuple[str,
         # Get word-level confidence data
         data = pytesseract.image_to_data(image, lang=lang, config=custom_config, output_type=Output.DICT)
         
-        # Filter out empty words (-1 conf or purely whitespace)
-        confidences = [int(c) for c, t in zip(data['conf'], data['text']) if int(c) != -1 and str(t).strip()]
+        # Filter out empty words (-1 conf or purely whitespace).
+        # Some pytesseract versions emit float confidence strings ("95.5"),
+        # so parse via float() before int() to avoid a ValueError.
+        confidences = [
+            float(c)
+            for c, t in zip(data['conf'], data['text'])
+            if float(c) != -1 and str(t).strip()
+        ]
         avg_conf = sum(confidences) / len(confidences) if confidences else 0.0
-        
+
         return text, avg_conf
     except pytesseract.TesseractNotFoundError:
         log.error("Tesseract not found! Is it installed and TESSERACT_CMD set in .env?")
@@ -61,13 +67,17 @@ def extract_text_from_images(images: list[Image.Image]) -> tuple[str, float]:
     
     log.info("Running OCR on {} image(s)", len(images))
     extracted_texts = []
-    total_conf = 0.0
-    
+    page_confs: list[float] = []
+
     for i, img in enumerate(images):
         text, conf = extract_text_from_image(img)
         extracted_texts.append(text)
-        total_conf += conf
+        # Only pages that actually produced recognisable words contribute to the
+        # average. A blank cover page or a failed page returns 0.0 and would
+        # otherwise unfairly drag the reported confidence down.
+        if text.strip():
+            page_confs.append(conf)
         log.debug("  OCR complete for image {} (Conf: {:.2f}%)", i + 1, conf)
-        
-    avg_conf = total_conf / len(images)
+
+    avg_conf = sum(page_confs) / len(page_confs) if page_confs else 0.0
     return "\n\n".join(extracted_texts), avg_conf

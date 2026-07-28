@@ -285,6 +285,18 @@ python scripts/evaluate_accuracy.py
 
 ---
 
+## Running Tests
+
+The `tests/` suite covers date/amount normalization, the field extractor's
+table parsing, the Excel exporter, and the web server's security checks
+(path-traversal and API-key masking). Run it with:
+
+```bash
+venv\Scripts\python.exe -m pytest tests/ -q
+```
+
+---
+
 ## Excel Output
 
 The generated `.xlsx` contains two sheets:

@@ -6,6 +6,21 @@
 
 'use strict';
 
+// ══════════════════════════════════════════════════════════ SECURITY
+// Escape untrusted values (OCR output, uploaded filenames, vendor names, …)
+// before interpolating them into innerHTML. Without this, an invoice uploaded
+// as e.g. `<img src=x onerror=alert(1)>.pdf` would execute script in anyone's
+// browser who views the results/dashboard (stored XSS).
+function esc(v) {
+  if (v === null || v === undefined) return '';
+  return String(v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // ══════════════════════════════════════════════════════════ STATE
 let currentJobId = null;
 let currentResultsJobId = null;
@@ -121,7 +136,7 @@ async function loadDashboard() {
       <tr onclick="loadResultsForJob('${j.job_id}')" class="cursor-pointer group">
         <td class="px-6 py-4 font-mono text-xs text-primary">#${j.job_id}</td>
         <td class="px-6 py-4">
-          <span class="badge ${j.extractor_mode === 'llm' ? 'badge-warn' : 'badge-success'}">${j.extractor_mode}</span>
+          <span class="badge ${j.extractor_mode === 'llm' ? 'badge-warn' : 'badge-success'}">${esc(j.extractor_mode)}</span>
         </td>
         <td class="px-6 py-4 text-sm">${j.total}</td>
         <td class="px-6 py-4 text-sm text-tertiary font-bold">${j.extracted}</td>
@@ -176,12 +191,21 @@ function handleFileSelect(e) {
   e.target.value = '';
 }
 
+const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;  // 200 MB total — must match server
+
 function addFiles(newFiles) {
   const allowed = ['.pdf', '.png', '.jpg', '.jpeg'];
+  let total = uploadedFiles.reduce((s, u) => s + (u.size || 0), 0);
   newFiles.forEach(f => {
     const ext = '.' + f.name.split('.').pop().toLowerCase();
     if (!allowed.includes(ext)) { showToast('Unsupported', `${f.name} is not a supported type.`, 'warn'); return; }
-    if (!uploadedFiles.find(u => u.name === f.name)) uploadedFiles.push(f);
+    if (uploadedFiles.find(u => u.name === f.name)) return;
+    if (total + (f.size || 0) > MAX_UPLOAD_BYTES) {
+      showToast('Too large', `Adding ${f.name} would exceed the 200 MB total upload limit.`, 'warn');
+      return;
+    }
+    total += f.size || 0;
+    uploadedFiles.push(f);
   });
   renderFileList();
 }
@@ -213,7 +237,7 @@ function renderFileList() {
       <div class="file-entry flex items-center gap-4 py-3.5 border-b border-outline-variant">
         <div class="text-[8px] tracking-[0.2em] uppercase text-on-surface-variant font-medium w-8 shrink-0">${typeLabel}</div>
         <div class="flex-1 min-w-0">
-          <div class="text-sm text-on-background font-medium truncate">${f.name}</div>
+          <div class="text-sm text-on-background font-medium truncate">${esc(f.name)}</div>
           <div class="text-[11px] text-on-surface-variant">${size}</div>
         </div>
         <button onclick="removeFile(${i})" class="text-on-surface-variant hover:text-on-background transition-colors duration-300 shrink-0">
@@ -417,25 +441,25 @@ function renderSummaryTable(rows) {
     const confTxt   = confPct >= 80 ? 'rgb(var(--color-primary))' : confPct >= 60 ? 'rgb(var(--color-on-surface-variant))' : 'rgb(var(--color-error))';
     const badgeType = confPct >= 80 ? 'badge-success' : confPct >= 60 ? 'badge-warn' : 'badge-error';
     const badgeText = confPct >= 80 ? 'Extracted' : confPct >= 60 ? 'Review' : 'Flagged';
-    const initials  = (r.vendor_name || '??').substring(0,2).toUpperCase();
+    const initials  = esc((r.vendor_name || '??').substring(0,2).toUpperCase());
     return `
       <tr onclick="openDrawer(${i})">
         <td class="py-5 pr-10">
           <div class="flex items-center gap-3">
             <div class="w-8 h-8 bg-surface-container flex items-center justify-center text-[11px] font-medium text-on-surface tracking-wide shrink-0">${initials}</div>
             <div>
-              <div class="font-headline text-base font-light text-on-background">${r.vendor_name || '<span class="text-on-surface-variant">Unknown</span>'}</div>
-              <div class="text-[11px] text-on-surface-variant truncate max-w-[140px] font-mono">${r.source_file || ''}</div>
+              <div class="font-headline text-base font-light text-on-background">${esc(r.vendor_name) || '<span class="text-on-surface-variant">Unknown</span>'}</div>
+              <div class="text-[11px] text-on-surface-variant truncate max-w-[140px] font-mono">${esc(r.source_file)}</div>
             </div>
           </div>
         </td>
-        <td class="py-5 pr-10 font-mono text-xs text-on-surface-variant">${r.invoice_number || '—'}</td>
-        <td class="py-5 pr-10 text-xs text-on-surface-variant">${r.invoice_date || '—'}</td>
-        <td class="py-5 pr-10 font-mono text-sm font-medium text-on-background">${r.total_amount || '—'}</td>
+        <td class="py-5 pr-10 font-mono text-xs text-on-surface-variant">${esc(r.invoice_number) || '—'}</td>
+        <td class="py-5 pr-10 text-xs text-on-surface-variant">${esc(r.invoice_date) || '—'}</td>
+        <td class="py-5 pr-10 font-mono text-sm font-medium text-on-background">${esc(r.total_amount) || '—'}</td>
         <td class="py-5 pr-10">
           <div class="flex items-center gap-2.5">
             <div class="conf-bar w-16"><div class="conf-bar-fill" style="width:${confPct}%; background:${confFill};"></div></div>
-            <span class="text-[11px] font-medium" style="color:${confTxt}">${r.ocr_confidence || 'N/A'}</span>
+            <span class="text-[11px] font-medium" style="color:${confTxt}">${esc(r.ocr_confidence) || 'N/A'}</span>
           </div>
         </td>
         <td class="py-5 pr-10"><span class="badge ${badgeType}">${badgeText}</span></td>
@@ -460,13 +484,13 @@ function renderLineItemsTable(results) {
   }
   tbody.innerHTML = rows.map(item => `
     <tr>
-      <td class="py-4 pr-8 text-[11px] font-mono text-on-surface-variant truncate max-w-[100px]">${item._source || ''}</td>
-      <td class="py-4 pr-8 text-[11px] font-mono text-on-surface-variant">${item._inv || '—'}</td>
-      <td class="py-4 pr-8 text-sm text-on-background">${item.Description || item.description || '—'}</td>
-      <td class="py-4 pr-8 text-xs font-mono text-on-surface-variant">${item.Qty || item.quantity || '—'}</td>
-      <td class="py-4 pr-8 text-xs font-mono text-on-background">${item['Unit Price'] || item.unit_price || '—'}</td>
-      <td class="py-4 pr-8 text-xs font-mono text-on-surface-variant">${item['Tax Rate'] || item.tax_rate || '—'}</td>
-      <td class="py-4 text-xs font-mono font-medium text-on-background">${item['Line Total'] || item.line_total || '—'}</td>
+      <td class="py-4 pr-8 text-[11px] font-mono text-on-surface-variant truncate max-w-[100px]">${esc(item._source)}</td>
+      <td class="py-4 pr-8 text-[11px] font-mono text-on-surface-variant">${esc(item._inv) || '—'}</td>
+      <td class="py-4 pr-8 text-sm text-on-background">${esc(item.Description || item.description) || '—'}</td>
+      <td class="py-4 pr-8 text-xs font-mono text-on-surface-variant">${esc(item.Qty || item.quantity) || '—'}</td>
+      <td class="py-4 pr-8 text-xs font-mono text-on-background">${esc(item['Unit Price'] || item.unit_price) || '—'}</td>
+      <td class="py-4 pr-8 text-xs font-mono text-on-surface-variant">${esc(item['Tax Rate'] || item.tax_rate) || '—'}</td>
+      <td class="py-4 text-xs font-mono font-medium text-on-background">${esc(item['Line Total'] || item.line_total) || '—'}</td>
     </tr>`
   ).join('');
 }
@@ -523,8 +547,8 @@ function openDrawer(index) {
     <div class="space-y-0 mb-8">
       ${fields.map(([k, v]) => `
         <div class="flex items-baseline justify-between py-3.5 border-b border-outline-variant">
-          <div class="text-[9px] tracking-[0.25em] uppercase text-on-surface-variant font-medium shrink-0 mr-4">${k}</div>
-          <div class="text-sm text-on-background font-light text-right">${v}</div>
+          <div class="text-[9px] tracking-[0.25em] uppercase text-on-surface-variant font-medium shrink-0 mr-4">${esc(k)}</div>
+          <div class="text-sm text-on-background font-light text-right">${esc(v)}</div>
         </div>`).join('')}
     </div>
 
@@ -544,9 +568,9 @@ function openDrawer(index) {
           <tbody class="divide-y divide-outline-variant">
             ${lineItems.map(item => `
               <tr>
-                <td class="px-4 py-3 text-xs text-on-background">${item.Description || item.description || '—'}</td>
-                <td class="px-4 py-3 text-right font-mono text-xs text-on-surface-variant">${item.Qty || item.quantity || '—'}</td>
-                <td class="px-4 py-3 text-right font-mono text-xs font-medium text-on-background">${item['Line Total'] || item.line_total || '—'}</td>
+                <td class="px-4 py-3 text-xs text-on-background">${esc(item.Description || item.description) || '—'}</td>
+                <td class="px-4 py-3 text-right font-mono text-xs text-on-surface-variant">${esc(item.Qty || item.quantity) || '—'}</td>
+                <td class="px-4 py-3 text-right font-mono text-xs font-medium text-on-background">${esc(item['Line Total'] || item.line_total) || '—'}</td>
               </tr>`).join('')}
           </tbody>
         </table>

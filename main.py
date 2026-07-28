@@ -6,15 +6,13 @@ Usage:
     python main.py --input data/samples/ --output output/excel/my_report.xlsx
     python main.py --input path/to/invoice.pdf
 
-Pipeline per PDF:
-  1. Classify pages (text vs scanned)
+Pipeline per file:
+  1. Classify PDF pages (text vs scanned); images go straight to OCR
   2. Extract text from text-based pages (pdfplumber)
-  3. Apply regex → structured invoice fields
-  4. Normalize fields (dates, amounts, strings)
-  5. Export all invoices to Excel
-
-Note: Scanned pages are logged as warnings and skipped in this phase.
-      OCR support for scanned pages will be added in the next phase.
+  3. OCR scanned pages / image files (rasterize → preprocess → Tesseract)
+  4. Apply LLM or regex/spatial extraction → structured invoice fields
+  5. Normalize fields (dates, amounts, strings)
+  6. Export all invoices to Excel
 """
 
 from __future__ import annotations
@@ -106,30 +104,36 @@ def process_file(file_path: Path, extractor_mode: str = "local") -> ExtractedInv
             log.error("Failed to classify PDF '{}': {}", file_path.name, e)
             return None
 
-        # Step 2: Extract text from native text pages
-        doc_content = extract_text_pages(file_path, classification)
-        full_text = doc_content.full_text
-        tables = doc_content.all_tables
-        
+        # Step 2: Extract text from native text pages.
+        # Guard like classify_pdf above so a single malformed/encrypted PDF
+        # degrades to a skipped file instead of crashing a whole sequential run.
+        try:
+            doc_content = extract_text_pages(file_path, classification)
+            full_text = doc_content.full_text
+            tables = doc_content.all_tables
+        except Exception as e:
+            log.error("Failed to extract text from PDF '{}': {}", file_path.name, e)
+            return None
+
         # Step 2.5: Extract text from scanned pages via OCR
         if classification.scanned_pages:
             log.info("Processing {} scanned page(s) via OCR...", len(classification.scanned_pages))
             from src.pdf_processor.rasterizer import rasterize_scanned_pages
             from src.ocr_engine.preprocessor import preprocess_for_ocr
             from src.ocr_engine.tesseract_runner import extract_text_from_images
-            
-            # 1. Rasterize
-            raw_images = rasterize_scanned_pages(file_path, classification)
-            
-            # 2. Preprocess
-            processed_images = [preprocess_for_ocr(img) for img in raw_images]
-            
-            # 3. OCR
-            ocr_text, avg_conf = extract_text_from_images(processed_images)
-            
-            # Merge OCR text into the main document content
-            if ocr_text:
-                full_text += "\n\n" + ocr_text
+
+            try:
+                # 1. Rasterize → 2. Preprocess → 3. OCR
+                raw_images = rasterize_scanned_pages(file_path, classification)
+                processed_images = [preprocess_for_ocr(img) for img in raw_images]
+                ocr_text, avg_conf = extract_text_from_images(processed_images)
+
+                # Merge OCR text into the main document content
+                if ocr_text:
+                    full_text += "\n\n" + ocr_text
+            except Exception as e:
+                # OCR failure shouldn't discard text already extracted natively.
+                log.error("OCR failed on scanned pages of '{}': {}", file_path.name, e)
 
     else:
         # Handle Raw Image File (e.g. .jpg, .png)
@@ -184,13 +188,7 @@ def process_file(file_path: Path, extractor_mode: str = "local") -> ExtractedInv
             source_file=file_path,
             tables=tables,
         )
-        
-        # Check extraction quality (critical fields & line items). If poor, and Gemini API key is available, fallback to LLM.
-        has_vendor = bool(invoice.vendor_name and invoice.vendor_name.strip())
-        has_total = bool(invoice.total_amount and invoice.total_amount.strip())
-        has_line_items = len(invoice.line_items) > 0
 
-        
     # Attach OCR confidence
     invoice.overall_ocr_confidence = avg_conf
 

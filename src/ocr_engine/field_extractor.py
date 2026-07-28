@@ -247,19 +247,23 @@ def _extract_line_items_from_tables(
                 or "amt" in header
             ):
                 col_map.setdefault("line_total", idx)
-            else:
-                # Capture any unknown column headers exactly as they appear
-                # Title-case it for aesthetics (e.g. "salesperson" -> "Salesperson")
-                clean_header = str(table[0][idx]).strip().title()
+            elif header:
+                # Capture any unknown column headers exactly as they appear.
+                # Guard on header so a None/blank header cell (which becomes ""
+                # after the lower/strip above) doesn't become a literal "None"
+                # column. Title-case for aesthetics.
+                clean_header = header.strip().title()
                 if clean_header and clean_header not in col_map:
-                    if __import__("re").match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_header) and not __import__("re").search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_header):
+                    if re.match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_header) and not re.search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_header):
                         col_map[clean_header] = idx
 
         def cell(row, key):
             idx = col_map.get(key)
             if idx is not None and idx < len(row):
                 val = row[idx]
-                return str(val).strip() if val else None
+                # Test for None, not truthiness, so a legitimate 0 quantity/amount
+                # is preserved instead of being dropped as "missing".
+                return str(val).strip() if val is not None else None
             return None
 
         for row in table[1:]:
@@ -306,62 +310,6 @@ def clean_numeric(val: Optional[str]) -> Optional[str]:
 
 # Improved number pattern that prevents matching across separate columns
 NUMBER_PATTERN = r"(?:\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d{3})+(?:,\d+)?|\d+(?:\s\d{3})+(?:[\.,]\d+)?|\d+(?:[\.,]\d+)?)"
-
-def get_max_tail_tokens(header_line: str) -> int:
-    lower = header_line.lower()
-    desc_keywords = ["description", "item", "particulars", "product", "service"]
-    pos = -1
-    for kw in desc_keywords:
-        pos = lower.find(kw)
-        if pos != -1:
-            pos += len(kw)
-            break
-    if pos == -1:
-        return 4
-    
-    text_to_right = header_line[pos:].strip()
-    if not text_to_right:
-        return 4
-        
-    cols = [c.strip() for c in re.split(r"\s{2,}", text_to_right) if c.strip()]
-    if len(cols) <= 1:
-        # Concept counting logic for single-spaced headers (common in Tesseract OCR output)
-        concepts = [
-            ("hsn_sac", [r'hsn\s*/\s*sac', r'hsn', r'sac']),
-            ("net_price", [r'unit\s+price', r'net\s+price', r'list\s+price', r'item\s+price']),
-            ("net_worth", [r'net\s+worth', r'net\s+amount', r'net\s+amt']),
-            ("gross_worth", [r'gross\s+worth', r'gross\s+amount', r'gross\s+total']),
-            ("tax_rate", [r'tax\s+rate', r'tax\s+amount', r'cgst\s+rate', r'sgst\s+rate', r'cgst\s+amount', r'sgst\s+amount', r'vat\s+amount', r'vat\s+\[%\]', r'vat']),
-            ("quantity", [r'qty', r'quantity', r'units', r'unit']),
-            ("um", [r'\bum\b', r'\buom\b', r'\bpcs\b', r'\beach\b']),
-            ("price", [r'price']),
-            ("rate", [r'rate']),
-            ("net", [r'net']),
-            ("gross", [r'gross']),
-            ("total", [r'total']),
-            ("amount", [r'amount', r'amt']),
-            ("worth", [r'worth'])
-        ]
-        
-        matched_indices = set()
-        concept_count = 0
-        
-        tr_lower = text_to_right.lower()
-        for concept_name, patterns in concepts:
-            matched_concept = False
-            for pattern in patterns:
-                for match in re.finditer(pattern, tr_lower):
-                    start, end = match.span()
-                    if not any(idx in matched_indices for idx in range(start, end)):
-                        matched_indices.update(range(start, end))
-                        matched_concept = True
-            if matched_concept:
-                concept_count += 1
-                
-        return concept_count if concept_count > 0 else 4
-        
-    return len(cols)
-
 
 def parse_header_columns(header_line: str) -> List[str]:
     lower = header_line.lower()
@@ -558,7 +506,7 @@ def _extract_line_items_from_ocr_text(text: str) -> List[LineItem]:
                     
                     # Store ALL fields in extra_fields in raw order
                     clean_header = col_name.strip().title()
-                    if __import__("re").match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_header) and not __import__("re").search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_header):
+                    if re.match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_header) and not re.search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_header):
                         item.extra_fields[clean_header] = clean_val
             
             if item.quantity or item.line_total or item.unit_price:
@@ -874,42 +822,54 @@ def extract_invoice_fields(
             confidence[attr] = 0.0
 
     # Special parser for horizontal summary rows (especially for scanned image VAT tables)
-    # Look for a line starting with Total/Summary and containing multiple currency/numeric amounts
+    # Look for a line starting with Total/Summary and containing multiple currency amounts.
+    #
+    # Only *currency-shaped* tokens count: a value must carry a thousands
+    # separator or a decimal part (e.g. 1,800.00 / 11800.00 / 1 800,00). A bare
+    # integer like the "5" in "Total quantity: 5" or a "18" tax percent must not
+    # be treated as an amount, otherwise a stray "Total ..." line would clobber
+    # the correct totals. We also never overwrite a field the dedicated regex
+    # already captured with confidence 1.0.
+    CURRENCY_TOKEN = (
+        r"(?:[\$\u20AC\u00A3\u20B9]|Rs\.?|INR)?\s*"
+        r"(\d{1,3}(?:[,\s]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2})"
+    )
+
+    def _set_amount(attr: str, raw: str) -> None:
+        # Respect a value already found confidently by the labelled-field regex.
+        if confidence.get(attr) == 1.0:
+            return
+        setattr(invoice, attr, clean_numeric(raw))
+        confidence[attr] = 1.0
+
     for line in text.split("\n"):
         line = line.strip()
-        if re.match(r"(?i)^\W*(?:total|summary|grand\s+total)\b", line):
-            # Extract all numeric/decimal-like tokens from this line
-            amounts = re.findall(r"(?:[\$\u20AC\u00A3\u20B9]|Rs\.?|INR)?\s*(\d+[\s\d,]*[\.,]\d+|\d+)", line)
-            amounts = [a.strip() for a in amounts if a.strip()]
-            if len(amounts) >= 3:
-                invoice.subtotal = clean_numeric(amounts[0])
-                confidence["subtotal"] = 1.0
-                invoice.tax_amount = clean_numeric(amounts[1])
-                confidence["tax_amount"] = 1.0
-                invoice.total_amount = clean_numeric(amounts[2])
-                confidence["total_amount"] = 1.0
-                log.info("Extracted summary from horizontal row: subtotal={}, tax_amount={}, total_amount={}", 
-                         invoice.subtotal, invoice.tax_amount, invoice.total_amount)
-                break
-            elif len(amounts) == 2:
-                invoice.subtotal = clean_numeric(amounts[0])
-                confidence["subtotal"] = 1.0
-                invoice.total_amount = clean_numeric(amounts[1])
-                confidence["total_amount"] = 1.0
-                log.info("Extracted summary from horizontal row (2 cols): subtotal={}, total_amount={}", 
-                         invoice.subtotal, invoice.total_amount)
-                break
-            elif len(amounts) == 1:
-                invoice.total_amount = clean_numeric(amounts[0])
-                confidence["total_amount"] = 1.0
-                break
+        if not re.match(r"(?i)^\W*(?:total|summary|grand\s+total)\b", line):
+            continue
+        amounts = [a.strip() for a in re.findall(CURRENCY_TOKEN, line) if a.strip()]
+        if len(amounts) >= 3:
+            _set_amount("subtotal", amounts[0])
+            _set_amount("tax_amount", amounts[1])
+            _set_amount("total_amount", amounts[2])
+            log.info("Extracted summary from horizontal row: subtotal={}, tax_amount={}, total_amount={}",
+                     invoice.subtotal, invoice.tax_amount, invoice.total_amount)
+            break
+        elif len(amounts) == 2:
+            _set_amount("subtotal", amounts[0])
+            _set_amount("total_amount", amounts[1])
+            log.info("Extracted summary from horizontal row (2 cols): subtotal={}, total_amount={}",
+                     invoice.subtotal, invoice.total_amount)
+            break
+        elif len(amounts) == 1:
+            _set_amount("total_amount", amounts[0])
+            break
     
     # Store any remaining header data into invoice extra_fields if we add it
     invoice.extra_fields = {}
     for h_key, h_val in header_data.items():
         if h_key not in ["date", "due date"] and h_key not in consumed_headers:
             clean_k = h_key.title()
-            if __import__("re").match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_k) and not __import__("re").search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_k) and "!" not in clean_k:
+            if re.match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_k) and not re.search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_k) and "!" not in clean_k:
                 invoice.extra_fields[clean_k] = h_val
 
     # ── Line items from tables ───────────────────────────────────────────────

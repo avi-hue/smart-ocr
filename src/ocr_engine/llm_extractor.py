@@ -57,9 +57,15 @@ class LLMInvoiceData(BaseModel):
 # Extraction Logic
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Characters per token is roughly 4 for English text.
-# Capping at ~4 000 tokens keeps each request well within free-tier limits.
+# Characters per token is roughly 4 for English text, so 128k chars is
+# ~32k tokens — comfortably inside the flash context window while still
+# capping worst-case multi-page documents.
 _MAX_CHARS = 128_000
+
+# Model id is overridable via the GEMINI_MODEL env var so the deployment can
+# track whatever flash model is current without a code change. The default is
+# a widely-available GA model that supports structured (schema) output.
+_DEFAULT_MODEL = "gemini-2.5-flash"
 
 
 def extract_invoice_via_llm(text: str, source_file: str | Path) -> ExtractedInvoice:
@@ -101,9 +107,12 @@ def extract_invoice_via_llm(text: str, source_file: str | Path) -> ExtractedInvo
     import time
     import re
 
-    # Exponential backoff delays (seconds) for 429 rate-limit retries
-    # Attempt:  1    2    3     4     5
-    # Wait(s):  15   30   60   120   240
+    model_name = os.environ.get("GEMINI_MODEL", _DEFAULT_MODEL)
+
+    # Exponential backoff delays (seconds) for 429 rate-limit retries.
+    # The final attempt does not sleep, so the real waits are:
+    # Attempt:  1    2    3     4    (5 = terminal, no wait)
+    # Wait(s):  15   30   60   120
     BACKOFF_BASE = 15
     MAX_RETRIES = 5
 
@@ -111,7 +120,7 @@ def extract_invoice_via_llm(text: str, source_file: str | Path) -> ExtractedInvo
     for attempt in range(MAX_RETRIES):
         try:
             response = client.models.generate_content(
-                model='gemini-3.5-flash',
+                model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -128,11 +137,35 @@ def extract_invoice_via_llm(text: str, source_file: str | Path) -> ExtractedInvo
             error_msg = str(e)
             is_retryable_overload = "503" in error_msg or "10054" in error_msg or "Connection" in error_msg
             is_rate_limited = "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg
+            # Fatal configuration errors (bad/expired key, wrong credential type,
+            # non-existent model). These will never succeed on retry, so surface
+            # them loudly with actionable guidance instead of silently returning
+            # an empty invoice that looks like a successful-but-empty extraction.
+            is_fatal_config = any(
+                marker in error_msg
+                for marker in ("401", "403", "404", "API_KEY_INVALID",
+                               "PERMISSION_DENIED", "UNAUTHENTICATED", "NOT_FOUND")
+            )
+
+            if is_fatal_config:
+                log.error(
+                    "Gemini rejected the request for model '{}' ({}). This is a "
+                    "configuration problem, not a transient error: check that "
+                    "GEMINI_API_KEY is a valid AI Studio key (starts with 'AIza') "
+                    "and that GEMINI_MODEL names a model your key can access. "
+                    "Falling back to the local extractor.",
+                    model_name, error_msg.splitlines()[0][:200],
+                )
+                return ExtractedInvoice(source_file=Path(source_file))
 
             if is_rate_limited:
                 if attempt < MAX_RETRIES - 1:
-                    # Prefer the API-suggested retry delay; fall back to exponential backoff
-                    delay_match = re.search(r'retry[_ ]after[":\s]*(\d+)', error_msg, re.IGNORECASE)
+                    # Prefer the API-suggested retry delay; fall back to exponential
+                    # backoff. Gemini reports it as e.g. "retryDelay": "56s".
+                    delay_match = re.search(
+                        r'retry[_ ]?(?:after|delay)"?[:\s]*"?(\d+)',
+                        error_msg, re.IGNORECASE,
+                    )
                     api_suggested = int(delay_match.group(1)) if delay_match else None
                     wait = api_suggested if api_suggested else BACKOFF_BASE * (2 ** attempt)
                     log.warning(
@@ -196,6 +229,17 @@ def extract_invoice_via_llm(text: str, source_file: str | Path) -> ExtractedInvo
 
     # Assume high confidence since the LLM extracted it semantically
     invoice.extraction_confidence = {k: 1.0 for k in data.model_dump().keys() if getattr(data, k)}
-    
+
+    # Detect an all-empty response so callers can tell "genuinely empty invoice"
+    # apart from a silent extraction failure and fall back to the local parser.
+    scalars = data.model_dump(exclude={"line_items"})
+    if not any(v for v in scalars.values()) and not invoice.line_items:
+        log.warning(
+            "LLM returned no fields and no line items for '{}' — treating as an "
+            "empty extraction (caller may fall back to the local extractor).",
+            Path(source_file).name,
+        )
+        return invoice
+
     log.info("LLM Extraction successful. Found {} line items.", len(invoice.line_items))
     return invoice

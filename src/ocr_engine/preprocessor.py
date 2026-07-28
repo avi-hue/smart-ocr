@@ -20,18 +20,18 @@ def preprocess_for_ocr(image: Image.Image) -> Image.Image:
     """
     # Convert PIL Image to OpenCV format (numpy array)
     open_cv_image = np.array(image)
-    
-    # Convert RGB to BGR (OpenCV default)
-    # If the image has an alpha channel, we drop it or convert properly
-    if len(open_cv_image.shape) == 3 and open_cv_image.shape[2] == 3:
-        img_bgr = cv2.cvtColor(open_cv_image, cv2.COLOR_RGB2BGR)
-    elif len(open_cv_image.shape) == 3 and open_cv_image.shape[2] == 4:
-        img_bgr = cv2.cvtColor(open_cv_image, cv2.COLOR_RGBA2BGR)
-    else:
-        img_bgr = open_cv_image
 
-    # 1. Grayscale
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    # 1. Grayscale — PIL gives RGB(A), so convert straight to gray with the
+    #    correct luma weights. A round-trip through BGR would swap the R and B
+    #    coefficients and slightly corrupt grayscale for coloured invoices.
+    #    Images that are already single-channel (mode "L") are used as-is;
+    #    running BGR2GRAY on a 2-D array would raise cv2.error.
+    if open_cv_image.ndim == 2:
+        gray = open_cv_image
+    elif open_cv_image.shape[2] == 4:
+        gray = cv2.cvtColor(open_cv_image, cv2.COLOR_RGBA2GRAY)
+    else:
+        gray = cv2.cvtColor(open_cv_image, cv2.COLOR_RGB2GRAY)
 
     # 2. Upscale 2x — single biggest improvement for small/dense text like numbers in tables
     gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
