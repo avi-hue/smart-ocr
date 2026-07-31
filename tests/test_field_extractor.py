@@ -15,7 +15,9 @@ def test_summary_parser_accepts_currency_shaped_total():
     text = "ACME Corp\nGrand Total 1,180.00\n"
     inv = extract_invoice_fields(text=text, source_file=Path("x.pdf"))
     assert inv.total_amount is not None
-    assert "1,180" in inv.total_amount
+    # The resolver emits a clean numeric string; assert the value, not the
+    # source formatting, so digit grouping stays an exporter concern.
+    assert float(inv.total_amount) == 1180.00
 
 
 def test_table_cell_preserves_zero_value():

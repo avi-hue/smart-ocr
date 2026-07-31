@@ -50,6 +50,10 @@ QUANTITY_KEYS = {"quantity"}
 MONEY_FORMAT = "#,##0.00"
 QTY_FORMAT = "0.###"
 
+# Amber tint for values the extractor could not verify (confidence < 1.0).
+UNVERIFIED_FILL = PatternFill("solid", fgColor="FFEB9C")
+UNVERIFIED_FONT = Font(color="9C6500")
+
 # Column order for Summary sheet
 SUMMARY_COLUMNS = [
     ("source_file",    "Source File"),
@@ -106,8 +110,21 @@ def _write_header(ws, columns: list[tuple[str, str]]) -> None:
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
 
-def _write_data_row(ws, row_idx: int, data: dict, columns: list[tuple[str, str]]) -> None:
-    """Write a single data row with alternating background."""
+def _write_data_row(
+    ws,
+    row_idx: int,
+    data: dict,
+    columns: list[tuple[str, str]],
+    confidence: dict | None = None,
+) -> None:
+    """
+    Write a single data row with alternating background.
+
+    ``confidence`` maps field name -> 0.0-1.0. Values the extractor could not
+    prove (a total that didn't reconcile, a field taken on label score alone)
+    are tinted amber so a reviewer can find the handful of cells worth checking
+    instead of trusting or re-keying the whole sheet.
+    """
     fill = ALT_ROW_FILL if row_idx % 2 == 0 else PatternFill()
     for col_idx, (key, _) in enumerate(columns, start=1):
         value = data.get(key, "")
@@ -115,6 +132,14 @@ def _write_data_row(ws, row_idx: int, data: dict, columns: list[tuple[str, str]]
         cell.fill      = fill
         cell.border    = CELL_BORDER
         cell.alignment = WRAP_ALIGN
+
+        # Only tint cells that actually carry a value; a blank field is absent,
+        # not unverified. (str(None) is "None", so test the object, not the text.)
+        if confidence is not None and value is not None and str(value).strip():
+            conf = confidence.get(key)
+            if conf is not None and conf < 1.0:
+                cell.fill = UNVERIFIED_FILL
+                cell.font = UNVERIFIED_FONT
 
         # Write monetary/numeric columns as real numbers so Excel can SUM/sort.
         # Values that aren't clean numbers (e.g. "10%", blanks) stay as text.
@@ -278,8 +303,9 @@ def export_to_excel(
     
     _write_header(ws_summary, dynamic_summary_cols)
 
-    for row_idx, data in enumerate(summary_data_list, start=2):
-        _write_data_row(ws_summary, row_idx, data, dynamic_summary_cols)
+    for row_idx, (data, invoice) in enumerate(zip(summary_data_list, invoices), start=2):
+        _write_data_row(ws_summary, row_idx, data, dynamic_summary_cols,
+                        confidence=invoice.extraction_confidence)
 
     _auto_column_width(ws_summary)
 

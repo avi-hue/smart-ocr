@@ -26,6 +26,31 @@ def test_amounts_written_as_numeric_cells(tmp_path):
     assert cell.value == 1180.0
 
 
+def test_unverified_values_are_tinted_but_proven_ones_are_not(tmp_path):
+    # A field the extractor could not prove (confidence < 1.0) is tinted so a
+    # reviewer can find it; a reconciled field and an empty cell are left alone.
+    inv = ExtractedInvoice(
+        source_file=Path("a.pdf"),
+        invoice_number="INV-1",
+        total_amount="1180.00",
+        purchase_order="PO-9",
+        extraction_confidence={
+            "total_amount": 1.0,      # reconciled
+            "purchase_order": 0.5,    # guessed from value shape
+            "due_date": 0.0,          # absent entirely
+        },
+    )
+    out = export_to_excel([inv], output_path=tmp_path / "out.xlsx")
+    ws = _load(out)["Invoice Summary"]
+    headers = [c.value for c in ws[1]]
+
+    def fill_of(label):
+        return ws.cell(row=2, column=headers.index(label) + 1).fill.fgColor.rgb
+
+    assert fill_of("PO Number") == "00FFEB9C"
+    assert fill_of("Grand Total") != "00FFEB9C"
+
+
 def test_line_items_use_unified_schema_no_scatter(tmp_path):
     # One invoice with canonical LineItem attrs, another whose extra_fields carry
     # raw header synonyms. They must land in the SAME columns, not scatter.

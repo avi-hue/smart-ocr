@@ -1,9 +1,14 @@
 """
-field_extractor.py – Apply regex patterns to extract structured invoice fields
-from raw text (works for both text-based and OCR output).
+field_extractor.py – Extract structured invoice fields from raw text (works for
+both text-based and OCR output).
+
+Scalar header and totals fields are resolved by ``resolver.py``, which scores
+candidates and prefers the set that balances arithmetically. Line items, party
+details and table parsing live here.
 
 Consumes:
-  - invoice_structures.py  (regex patterns, field definitions)
+  - invoice_structures.py  (field definitions, line-item columns)
+  - resolver.py            (scalar field resolution, value parsing)
   - DocumentContent        (from text_extractor.py)
 
 Returns an ExtractedInvoice dataclass.
@@ -16,6 +21,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from src.ocr_engine.resolver import (
+    CONF_SCORED,
+    parse_amount,
+    parse_date,
+    resolve_all,
+)
 from src.utils.invoice_structures import (
     ALL_FIELDS,
     LINE_ITEM_COLUMNS,
@@ -296,7 +307,11 @@ def _extract_line_items_from_tables(
                 line_total   = cell(row, "line_total"),
                 extra_fields = extras,
             ))
-        break  # use the first matching table
+
+        # Continue to the next table rather than stopping here: pdfplumber
+        # returns one table per page, so a multi-page invoice repeats its
+        # header on every page. Stopping at the first match dropped every
+        # continuation page (180 line items became 18).
 
     return items
 
@@ -742,6 +757,56 @@ def _extract_party_info(text: str, tables: list | None = None) -> dict:
 
 
 
+def _sum_line_totals(items: List[LineItem]) -> Optional[float]:
+    """
+    Sum the line-item totals, or None when too few rows carry a usable amount.
+
+    Feeds the resolver as an independent check on the subtotal: when several
+    candidate combinations balance, the one whose subtotal matches the line
+    items is the right one.
+    """
+    values = [parse_amount(li.line_total) for li in items]
+    values = [v for v in values if v is not None]
+    if not values or len(values) < max(1, len(items) // 2):
+        return None
+    return sum(values)
+
+
+def _totals_incomplete(invoice: ExtractedInvoice) -> bool:
+    """True when any of the three totals fields is still missing."""
+    return not (invoice.subtotal and invoice.tax_amount and invoice.total_amount)
+
+
+def _looks_like_column_label(key: str) -> bool:
+    """
+    True when a header-table key is a genuine label rather than a value.
+
+    Header-table parsing occasionally pairs cells wrongly and yields a key like
+    "25/06/2026" or "3,384.00". Promoting those to Excel columns produces a
+    stray column in every export, so they are rejected here.
+    """
+    key = (key or "").strip()
+    if not (2 <= len(key) <= 30):
+        return False
+    if not re.search(r"[A-Za-z]{2}", key):        # needs real words
+        return False
+    if parse_date(key) or parse_amount(key) is not None:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9\s./#&'-]+", key):
+        return False
+    # Identifiers masquerading as labels: a label is prose ("P.O. Number"),
+    # whereas a captured value carries long digit runs ("MHL/HYD/2026/6601",
+    # "FD7A8766F1362062"). Reject anything that reads like a code.
+    if re.search(r"\d{3,}", key):
+        return False
+    if len(re.findall(r"\d", key)) > len(key) / 4:
+        return False
+    if len(key.split()) > 4:
+        return False
+    # Labels that duplicate a canonical column, or OCR debris.
+    return not re.match(r"(?i)^(invoice|date|page|total|amount)\b", key)
+
+
 def extract_invoice_fields(
     text: str,
     source_file: str | Path,
@@ -773,76 +838,85 @@ def extract_invoice_fields(
         confidence[k] = 1.0 if party[k] else 0.0
         log.debug("  {:20} → {}", k, party[k] or "(not found)")
 
-    # Extract header table fields (for unstructured PO numbers, Salesperson, etc)
+    # ── Line items ───────────────────────────────────────────────────────────
+    # Extracted before the scalar fields because their summed total is an
+    # independent cross-check on the subtotal during reconciliation.
+    if tables:
+        invoice.line_items = _extract_line_items_from_tables(tables)
+        log.debug("  line_items          → {} row(s)", len(invoice.line_items))
+
+    if not invoice.line_items:
+        log.info("No line items extracted from tables. Attempting to parse line items from raw text...")
+        invoice.line_items = _extract_line_items_from_ocr_text(text)
+        log.debug("  line_items (raw text) → {} row(s)", len(invoice.line_items))
+
+    line_item_total = _sum_line_totals(invoice.line_items)
+
+    # ── Scalar fields via the resolver ───────────────────────────────────────
+    # Candidate scoring plus arithmetic reconciliation. See resolver.py for why
+    # this replaced per-field first-match-wins regex scanning.
+    for attr, res in resolve_all(text, line_item_total).items():
+        confidence[attr] = res.confidence
+        if res.value:
+            setattr(invoice, attr, res.value)
+            log.debug("  {:20} → {} (conf={:.2f}, {})",
+                      attr, res.value, res.confidence, res.source)
+        else:
+            log.debug("  {:20} → (not found)", attr)
+
+    # ── Header-table fields fill only the gaps the resolver left ─────────────
     header_data = _extract_header_table_fields(tables or [])
-
-    # ── Scalar fields via regex ──────────────────────────────────────────────
-    field_map = {f.name: f for f in ALL_FIELDS}
-
-    scalar_attrs = [
-        "invoice_number", "invoice_date", "due_date", "purchase_order",
-        "order_id", "ship_mode",
-        "vendor_gstin", "vendor_pan",
-        "subtotal", "tax_amount", "total_amount", "currency",
-    ]
-
     consumed_headers = set()
 
-    for attr in scalar_attrs:
-        inv_field = field_map.get(attr)
-        
-        # Check if the field was captured in header_data
-        header_match = False
-        for h_key, h_val in header_data.items():
-            # e.g., 'p.o. number' -> 'purchase_order'
-            if inv_field.name.replace("_", " ") in h_key or h_key.replace(".", "").replace(" ", "_") == inv_field.name:
-                setattr(invoice, attr, h_val)
-                confidence[attr] = 1.0
-                log.debug("  {:20} → {} (from header table)", attr, h_val)
-                header_match = True
-                consumed_headers.add(h_key)
-                break
-            if attr == "purchase_order" and "p.o." in h_key:
-                setattr(invoice, attr, h_val)
-                confidence[attr] = 1.0
-                log.debug("  {:20} → {} (from header table)", attr, h_val)
-                header_match = True
-                consumed_headers.add(h_key)
-                break
-        
-        if header_match:
+    for attr in ("invoice_number", "invoice_date", "due_date", "purchase_order",
+                 "order_id", "ship_mode", "vendor_gstin", "vendor_pan",
+                 "subtotal", "tax_amount", "total_amount", "currency"):
+        if getattr(invoice, attr, None):
             continue
+        spaced = attr.replace("_", " ")
+        for h_key, h_val in header_data.items():
+            normalized = h_key.replace(".", "").replace(" ", "_")
+            if (spaced in h_key
+                    or normalized == attr
+                    or (attr == "purchase_order" and "p.o." in h_key)):
+                setattr(invoice, attr, h_val)
+                confidence[attr] = CONF_SCORED
+                consumed_headers.add(h_key)
+                log.debug("  {:20} → {} (from header table)", attr, h_val)
+                break
 
-        if inv_field and inv_field.regex_hints:
-            value = _try_patterns(text, inv_field)
-            setattr(invoice, attr, value)
-            confidence[attr] = 1.0 if value else 0.0
-            log.debug("  {:20} → {}", attr, value or "(not found)")
-        else:
-            confidence[attr] = 0.0
+    # order_id has no resolver rule; keep the legacy pattern for it.
+    if not invoice.order_id:
+        order_field = {f.name: f for f in ALL_FIELDS}.get("order_id")
+        if order_field and order_field.regex_hints:
+            invoice.order_id = _try_patterns(text, order_field)
+            confidence["order_id"] = CONF_SCORED if invoice.order_id else 0.0
 
-    # Special parser for horizontal summary rows (especially for scanned image VAT tables)
-    # Look for a line starting with Total/Summary and containing multiple currency amounts.
+    # ── Last resort: horizontal summary rows ─────────────────────────────────
+    # Scanned VAT tables sometimes place the totals in one unlabelled row
+    # beneath a separate header ("Net | VAT | Gross"). There is no inline label
+    # for the resolver to bind to, so positional order is all we have. This runs
+    # only when reconciliation left a totals field empty.
     #
     # Only *currency-shaped* tokens count: a value must carry a thousands
     # separator or a decimal part (e.g. 1,800.00 / 11800.00 / 1 800,00). A bare
     # integer like the "5" in "Total quantity: 5" or a "18" tax percent must not
     # be treated as an amount, otherwise a stray "Total ..." line would clobber
-    # the correct totals. We also never overwrite a field the dedicated regex
-    # already captured with confidence 1.0.
+    # the correct totals.
     CURRENCY_TOKEN = (
         r"(?:[\$\u20AC\u00A3\u20B9]|Rs\.?|INR)?\s*"
         r"(\d{1,3}(?:[,\s]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2})"
     )
 
     def _set_amount(attr: str, raw: str) -> None:
-        # Respect a value already found confidently by the labelled-field regex.
-        if confidence.get(attr) == 1.0:
+        # Never overwrite a value the resolver already established; this is a
+        # gap-filler for layouts whose totals carry no inline label.
+        if getattr(invoice, attr, None):
             return
         setattr(invoice, attr, clean_numeric(raw))
-        confidence[attr] = 1.0
+        confidence[attr] = CONF_SCORED
 
-    for line in text.split("\n"):
+    for line in text.split("\n") if _totals_incomplete(invoice) else []:
         line = line.strip()
         if not re.match(r"(?i)^\W*(?:total|summary|grand\s+total)\b", line):
             continue
@@ -864,23 +938,16 @@ def extract_invoice_fields(
             _set_amount("total_amount", amounts[0])
             break
     
-    # Store any remaining header data into invoice extra_fields if we add it
+    # ── Remaining header-table entries become extra Summary columns ──────────
+    # Only genuine *labels* may become columns. A mis-parsed header table can
+    # otherwise promote a value ("25/06/2026") to a column key, which then
+    # appears as a stray column across every exported row.
     invoice.extra_fields = {}
     for h_key, h_val in header_data.items():
-        if h_key not in ["date", "due date"] and h_key not in consumed_headers:
-            clean_k = h_key.title()
-            if re.match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_k) and not re.search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_k) and "!" not in clean_k:
-                invoice.extra_fields[clean_k] = h_val
-
-    # ── Line items from tables ───────────────────────────────────────────────
-    if tables:
-        invoice.line_items = _extract_line_items_from_tables(tables)
-        log.debug("  line_items          → {} row(s)", len(invoice.line_items))
-    
-    if not invoice.line_items:
-        log.info("No line items extracted from tables. Attempting to parse line items from raw text...")
-        invoice.line_items = _extract_line_items_from_ocr_text(text)
-        log.debug("  line_items (raw text) → {} row(s)", len(invoice.line_items))
+        if h_key in ("date", "due date") or h_key in consumed_headers:
+            continue
+        if _looks_like_column_label(h_key):
+            invoice.extra_fields[h_key.title()] = h_val
 
     invoice.extraction_confidence = confidence
 

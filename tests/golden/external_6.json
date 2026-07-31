@@ -1,0 +1,15 @@
+{
+  "source": "data/samples/external/external_6.pdf",
+  "note": "US commercial invoice, 11 pages. Sub-Total + Freight + State Tax = AMOUNT DUE. The tax rate (8.25%) sits inline in the tax label and must not be read as the tax amount.",
+  "fields": {
+    "invoice_number": "MIS-708533",
+    "invoice_date": "2026-06-25",
+    "due_date": "2026-07-25",
+    "ship_mode": "FedEx Freight Priority",
+    "currency": "USD",
+    "subtotal": "4412195.48",
+    "tax_amount": "364006.13",
+    "total_amount": "4864445.52"
+  },
+  "line_item_count": 220
+}

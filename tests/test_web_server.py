@@ -1,9 +1,25 @@
 """Security regression tests for web_server.py."""
 import io
+import time
 
 import pytest
 
 import web_server as ws
+
+
+def _await_job(job_id: str, timeout: float = 30.0) -> None:
+    """
+    Block until a background job finishes.
+
+    /api/process starts a daemon thread. Without this, the thread outlives the
+    test and logs into streams pytest has already closed, which surfaces as a
+    Loguru handler error during interpreter shutdown.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ws._jobs.get(job_id, {}).get("status") != "running":
+            return
+        time.sleep(0.02)
 
 
 @pytest.fixture()
@@ -52,3 +68,4 @@ def test_upload_sanitizes_malicious_filename(client, tmp_path, monkeypatch):
     for name in saved:
         assert "/" not in name and "\\" not in name
         assert "<" not in name and ">" not in name
+    _await_job(job_id)

@@ -1,0 +1,17 @@
+{
+  "source": "data/samples/external/external_5.pdf",
+  "note": "Indian GST invoice, 8 pages. Taxable Amount + CGST + SGST = Grand Total.",
+  "fields": {
+    "invoice_number": "KT/2026/INV/00842",
+    "invoice_date": "2026-06-25",
+    "due_date": "2026-07-25",
+    "purchase_order": "PO-CUST-20260601",
+    "vendor_gstin": "27AABCK5231M1ZV",
+    "vendor_pan": "AABCK5231M",
+    "currency": "INR",
+    "subtotal": "3384489.54",
+    "tax_amount": "609208.12",
+    "total_amount": "3993697.66"
+  },
+  "line_item_count": 180
+}

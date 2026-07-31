@@ -1,0 +1,16 @@
+{
+  "source": "data/samples/external/external_9.pdf",
+  "note": "Indian pharma GST invoice, 8 pages. 'Total Taxable Value' is the subtotal; 'Total Invoice Value' is the grand total. The PO number's label is split across two lines.",
+  "fields": {
+    "invoice_number": "MHL/HYD/2026/6601",
+    "invoice_date": "2026-06-25",
+    "purchase_order": "PO-MHL-2026-82",
+    "vendor_gstin": "36AAAFM0021G1ZS",
+    "vendor_pan": "AAAFM0021G",
+    "currency": "INR",
+    "subtotal": "3117164.35",
+    "tax_amount": "374059.72",
+    "total_amount": "3491224.07"
+  },
+  "line_item_count": 170
+}

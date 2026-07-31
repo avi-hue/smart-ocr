@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import Optional
 
 from src.ocr_engine.field_extractor import ExtractedInvoice, LineItem
+from src.ocr_engine.resolver import looks_like_date, parse_amount, parse_date
 from src.utils.logger import get_logger
 
 log = get_logger(__name__)
@@ -24,39 +25,6 @@ log = get_logger(__name__)
 # ──────────────────────────────────────────────────────────────────────────────
 # Date parsing
 # ──────────────────────────────────────────────────────────────────────────────
-
-_MONTH_MAP = {
-    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
-    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
-}
-
-
-def _expand_year(y: int) -> int:
-    """Expand a possibly 2-digit year to 4 digits (00-69 → 2000s, 70-99 → 1900s)."""
-    if y >= 100:
-        return y
-    return 2000 + y if y < 70 else 1900 + y
-
-
-def _assemble_ymd(a: int, b: int, y: int) -> Optional[str]:
-    """
-    Build YYYY-MM-DD from an ambiguous ``a/b/y`` date, defaulting to DD/MM.
-    Swaps to MM/DD when only the second component is a valid month, and returns
-    None when the values can't form a real calendar date.
-    """
-    y = _expand_year(y)
-    day, mo = a, b
-    if a > 12 and b <= 12:
-        # DD/MM — first component is unambiguously a day (e.g. 25/06)
-        day, mo = a, b
-    elif b > 12 and a <= 12:
-        # MM/DD — second component can't be a month, so it's the day (e.g. 06/25)
-        day, mo = b, a
-    # else: both ≤ 12 (ambiguous) → keep DD/MM default; both > 12 → invalid below
-    if not (1 <= mo <= 12 and 1 <= day <= 31):
-        return None
-    return f"{y:04d}-{mo:02d}-{day:02d}"
-
 
 def normalize_date(raw: Optional[str], reference_date: Optional[str] = None) -> Optional[str]:
     """
@@ -67,6 +35,9 @@ def normalize_date(raw: Optional[str], reference_date: Optional[str] = None) -> 
     If the string is a recognisable date shape but the values are out of range,
     returns None. If the string matches no known date shape at all, the original
     text is returned unchanged so the value is not silently lost.
+
+    The date grammar itself lives in ``resolver.parse_date`` so the extractor
+    and the cleaner can never disagree about what a date looks like.
     """
     if not raw:
         return None
@@ -90,40 +61,14 @@ def normalize_date(raw: Optional[str], reference_date: Optional[str] = None) -> 
         # If no reference date, return the term as-is (e.g. "Net 30")
         return raw
 
-    # Try YYYY-MM-DD style first (unambiguous, so it takes priority)
-    m = re.match(r"(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})$", raw)
-    if m:
-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+    iso = parse_date(raw)
+    if iso:
+        return iso
+
+    if looks_like_date(raw):
+        # Recognisable shape, impossible values (e.g. "31/13/2024").
         log.warning("Date has out-of-range values: '{}'", raw)
         return None
-
-    # Try DD/MM/YYYY (or MM/DD) style — 2- or 4-digit year
-    m = re.match(r"(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})$", raw)
-    if m:
-        result = _assemble_ymd(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        if result is None:
-            log.warning("Date has out-of-range values: '{}'", raw)
-        return result
-
-    # Try "Month DD, YYYY"
-    m = re.match(r"([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{2,4})", raw)
-    if m:
-        month_str = m.group(1).lower()[:3]
-        mo = _MONTH_MAP.get(month_str)
-        if mo:
-            d, y = int(m.group(2)), _expand_year(int(m.group(3)))
-            return f"{y:04d}-{mo:02d}-{d:02d}"
-
-    # Try "DD Month YYYY"
-    m = re.match(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{2,4})", raw)
-    if m:
-        month_str = m.group(2).lower()[:3]
-        mo = _MONTH_MAP.get(month_str)
-        if mo:
-            d, y = int(m.group(1)), _expand_year(int(m.group(3)))
-            return f"{y:04d}-{mo:02d}-{d:02d}"
 
     log.warning("Could not parse date: '{}'", raw)
     return raw   # unrecognised shape — return as-is rather than losing the value
@@ -135,63 +80,17 @@ def normalize_date(raw: Optional[str], reference_date: Optional[str] = None) -> 
 
 def normalize_amount(raw: Optional[str]) -> Optional[float]:
     """
-    Parse a currency string and return a float, handling European comma decimal separators
-    and spaces/commas as thousand separators.
+    Parse a currency string and return a float, handling European comma decimal
+    separators and spaces/commas as thousand separators.
+
+    The grammar lives in ``resolver.parse_amount`` so the extractor and the
+    cleaner share one definition of what a number is. This wrapper only adds the
+    warning for values the pipeline expected to be numeric.
     """
-    if not raw:
-        return None
-    work = raw.strip()
-
-    # Accounting-style negatives: "(1,234.56)" -> -1234.56
-    negative = False
-    if work.startswith("(") and work.endswith(")"):
-        negative = True
-        work = work[1:-1].strip()
-    if work.startswith("-"):
-        negative = True
-        work = work[1:].strip()
-
-    # Strip currency symbols, spelled-out names, and ISO codes (USD/EUR/GBP...).
-    cleaned = re.sub(
-        r"[₹$€£]|Rs\.?|INR|US\$|USD|EUR|GBP|AED|SGD|dollars?|rupees?|euros?|pounds?",
-        "", work, flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"[A-Z]{3}", "", cleaned).strip()
-    
-    # Handle dot/comma combination or individual dots/commas
-    if "." in cleaned and "," in cleaned:
-        dot_pos = cleaned.rfind(".")
-        comma_pos = cleaned.rfind(",")
-        if dot_pos > comma_pos:
-            cleaned = cleaned.replace(",", "")
-        else:
-            cleaned = cleaned.replace(".", "").replace(",", ".")
-    elif "," in cleaned:
-        if re.search(r",\d{2}$", cleaned):
-            cleaned = re.sub(r"\s+", "", cleaned).replace(",", ".")
-        else:
-            cleaned = cleaned.replace(",", "")
-    elif "." in cleaned:
-        if re.search(r"\.\d{2}$", cleaned):
-            cleaned = re.sub(r"\s+", "", cleaned)
-        else:
-            if re.search(r"\.\d{3}$", cleaned):
-                cleaned = cleaned.replace(".", "")
-            else:
-                cleaned = re.sub(r"\s+", "", cleaned)
-    else:
-        cleaned = re.sub(r"\s+", "", cleaned)
-
-    # Fix common OCR substitutions in numeric context: letter O -> 0, l/I -> 1.
-    # Apply when the glyph sits next to a digit on either side.
-    cleaned = re.sub(r"(?<=[0-9])[Oo]|[Oo](?=[0-9])", "0", cleaned)
-    cleaned = re.sub(r"(?<=[0-9])[lI]|[lI](?=[0-9])", "1", cleaned)
-    try:
-        val = float(cleaned)
-        return -val if negative else val
-    except ValueError:
+    val = parse_amount(raw)
+    if val is None and raw:
         log.warning("Could not parse amount: '{}'", raw)
-        return None
+    return val
 
 
 # ──────────────────────────────────────────────────────────────────────────────

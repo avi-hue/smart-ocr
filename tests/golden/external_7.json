@@ -1,0 +1,15 @@
+{
+  "source": "data/samples/external/external_7.pdf",
+  "note": "Australian tax invoice, 5 pages. 'Total Exclusive of GST' is the subtotal, not the grand total; due date is derived from 'Net 14 Days'.",
+  "fields": {
+    "invoice_number": "INV-21147",
+    "invoice_date": "2026-06-25",
+    "due_date": "2026-07-09",
+    "purchase_order": "PO-1264",
+    "currency": "AUD",
+    "subtotal": "2981286.61",
+    "tax_amount": "298128.66",
+    "total_amount": "3279415.27"
+  },
+  "line_item_count": 160
+}
