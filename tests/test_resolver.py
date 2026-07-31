@@ -154,6 +154,38 @@ def test_parse_amount(raw, expected):
     assert parse_amount(raw) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("raw,expected", [
+    ("35 I", 35.0),            # qty 35, wearing the "I" of the next cell's INR
+    ("97 I", 97.0),
+    ("23IN", 23.0),            # same bleed, no space to separate it
+    ("NR 711.41 I", 711.41),   # cut on both sides: "INR 711.41 INR"
+    ("R 3,447.61", 3447.61),
+])
+def test_a_currency_code_bled_across_a_column_boundary_is_recovered(raw, expected):
+    # pdfplumber cuts cells mid-token, so a column of "INR 711.41" arrives as
+    # "NR 711.41 I". Left alone these rows exported as unusable text; worse, the
+    # OCR glyph repair used to read that trailing I as a 1 and turn a quantity of
+    # 35 into 351 — a silent 10x error on 156 of 170 rows of one invoice.
+    assert parse_amount(raw) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("raw", [
+    "12 34",   # two columns collided; the answer is neither 12 nor 1234
+    "35 l",    # lowercase l is a misread digit as often as a bled code
+])
+def test_an_ambiguous_collision_is_rejected_rather_than_guessed(raw):
+    # Recovery is only safe where the residue is unmistakably part of a currency
+    # code. Everywhere else a fabricated number is worse than an empty cell.
+    assert parse_amount(raw) is None
+
+
+def test_glyph_repair_still_fires_when_the_glyph_touches_a_digit():
+    # The repair is real and must survive the fix above: OCR genuinely renders
+    # 12 as "I2" and 105 as "1O5" with no space in between.
+    assert parse_amount("I2") == pytest.approx(12.0)
+    assert parse_amount("1O5") == pytest.approx(105.0)
+
+
 def test_currency_prefers_an_explicit_iso_code_over_a_symbol():
     # An AUD invoice prints "$" too; the ISO code decides.
     assert resolve_currency("Total Amount Due: 3,279,415.27 AUD").value == "AUD"

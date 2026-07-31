@@ -48,18 +48,26 @@ def run_correctness(golden_dir: Path = GOLDEN_DIR) -> int:
     per_field = Counter()
     per_field_total = Counter()
     hits = total = 0
+    item_hits = item_total = 0
 
     for res in results:
         status = "OK" if res.hits == res.total and res.items_ok else "FAIL"
+        cells = (f"   pinned cells {res.item_hits}/{res.item_total}"
+                 if res.item_total else "")
         print(f"\n{res.name}  [{status}]  fields {res.hits}/{res.total}"
-              f"   line items {res.actual_items}/{res.expected_items}")
+              f"   line items {res.actual_items}/{res.expected_items}{cells}")
         for f in res.fields:
             per_field_total[f.name] += 1
             per_field[f.name] += f.ok
             if not f.ok:
                 print(f"    MISS {f.name:16} expected={f.expected!r} got={f.actual!r}")
+        for f in res.item_fields:
+            if not f.ok:
+                print(f"    MISS {f.name:24} expected={f.expected!r} got={f.actual!r}")
         hits += res.hits
         total += res.total
+        item_hits += res.item_hits
+        item_total += res.item_total
 
     print("\n" + "-" * 72)
     print("Per field:")
@@ -69,6 +77,12 @@ def run_correctness(golden_dir: Path = GOLDEN_DIR) -> int:
 
     items_ok = sum(1 for r in results if r.items_ok)
     print(f"\n  line-item counts   {items_ok}/{len(results)}")
+    if item_total:
+        # Counting rows only proves the table was found. These are cells read
+        # off the PDF by hand, so a column mapped into the wrong field shows up
+        # here even while every count still matches.
+        print(f"  line-item cells    {item_hits}/{item_total}  "
+              f"({item_hits / item_total * 100:5.1f}%)")
     print("-" * 72)
     if total:
         print(f"OVERALL: {hits}/{total} fields correct ({hits / total * 100:.1f}%)")

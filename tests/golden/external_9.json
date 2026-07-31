@@ -12,5 +12,33 @@
     "tax_amount": "374059.72",
     "total_amount": "3491224.07"
   },
-  "line_item_count": 170
+  "line_item_count": 170,
+  "line_items": [
+    {
+      "index": 0,
+      "description": "Omeprazole 20mg Batch: B2726",
+      "hsn_sac_code": "3004909",
+      "quantity": "35",
+      "unit_price": "547.24",
+      "tax_amount": "3447.61",
+      "line_total": "22601.01"
+    },
+    {
+      "index": 1,
+      "description": "Cetirizine 10mg Batch: D6626",
+      "quantity": "97",
+      "unit_price": "700.37",
+      "tax_amount": "8152.31",
+      "line_total": "76088.20"
+    },
+    {
+      "index": -1,
+      "description": "Atorvastatin 10mg Batch: D7826",
+      "quantity": "13",
+      "unit_price": "580.75",
+      "tax_amount": "815.37",
+      "line_total": "7610.14"
+    }
+  ],
+  "line_item_note": "Rate, not MRP, is the transacted unit price. Cells carry bled 'INR' fragments ('35 I')."
 }

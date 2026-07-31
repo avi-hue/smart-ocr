@@ -11,5 +11,29 @@
     "tax_amount": "364006.13",
     "total_amount": "4864445.52"
   },
-  "line_item_count": 220
+  "line_item_count": 220,
+  "line_items": [
+    {
+      "index": 0,
+      "description": "Industrial Component – Grade A – Spec 4340",
+      "quantity": "76",
+      "unit_price": "796.62",
+      "line_total": "51461.65"
+    },
+    {
+      "index": 1,
+      "description": "Industrial Component – Grade A – Spec 316SS",
+      "quantity": "87",
+      "unit_price": "485.42",
+      "line_total": "42231.54"
+    },
+    {
+      "index": -1,
+      "description": "Industrial Component – Grade A – Spec 4140",
+      "quantity": "34",
+      "unit_price": "794.05",
+      "line_total": "26997.70"
+    }
+  ],
+  "line_item_note": "Header cell is split as 'Item No' / '. Part #' by pdfplumber; Net Amount is discount-applied."
 }

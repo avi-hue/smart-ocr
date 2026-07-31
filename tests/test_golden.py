@@ -32,3 +32,10 @@ def test_golden_document(spec):
         f"line-item count drifted: got {result.actual_items}, "
         f"expected {result.expected_items}"
     )
+
+    # A count only proves the table was found. These are the cells read off the
+    # PDF by hand, so a column landing in the wrong field fails here even when
+    # every count and every header field still matches.
+    wrong_cells = [f"{f.name}: expected {f.expected!r}, got {f.actual!r}"
+                   for f in result.item_fields if not f.ok]
+    assert not wrong_cells, "incorrect line-item cells:\n  " + "\n  ".join(wrong_cells)

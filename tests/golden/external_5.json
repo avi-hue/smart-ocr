@@ -13,5 +13,33 @@
     "tax_amount": "609208.12",
     "total_amount": "3993697.66"
   },
-  "line_item_count": 180
+  "line_item_count": 180,
+  "line_items": [
+    {
+      "index": 0,
+      "sr_no": "1",
+      "description": "IT Service Component 1 Ref: SOW-2027-758",
+      "hsn_sac_code": "998315",
+      "quantity": "54",
+      "unit_price": "481.73",
+      "line_total": "22111.41"
+    },
+    {
+      "index": 1,
+      "sr_no": "2",
+      "description": "IT Service Component 2 Ref: SOW-2028-411",
+      "quantity": "15",
+      "unit_price": "211.24",
+      "line_total": "2693.31"
+    },
+    {
+      "index": -1,
+      "sr_no": "180",
+      "description": "IT Service Component 180 Ref: SOW-2206-174",
+      "quantity": "54",
+      "unit_price": "242.33",
+      "line_total": "11122.95"
+    }
+  ],
+  "line_item_note": "Line totals are net of the printed Disc. %: 54 x 481.73 x 0.85 = 22,111.41."
 }

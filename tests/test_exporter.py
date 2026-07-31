@@ -86,3 +86,30 @@ def test_extra_column_order_is_deterministic(tmp_path):
         headers = [c.value for c in _load(out)["Invoice Summary"][1]]
         orders.append([h for h in headers if h in ("Alpha", "Bravo", "Charlie")])
     assert orders[0] == orders[1] == orders[2] == ["Alpha", "Bravo", "Charlie"]
+
+
+def test_hostile_text_from_a_pdf_is_not_written_as_a_formula(tmp_path):
+    # openpyxl types any string starting with "=" as a formula, so an invoice
+    # carrying "=cmd|'/C calc'!A0" in its number field would land in the
+    # reviewer's workbook as an executable cell. The text must survive verbatim
+    # as text.
+    payload = "=cmd|'/C calc'!A0"
+    inv = ExtractedInvoice(
+        source_file=Path("hostile.pdf"),
+        invoice_number=payload,
+        total_amount="100.00",
+        line_items=[LineItem(description='=HYPERLINK("http://evil","click")',
+                             quantity="1", unit_price="1.00", line_total="1.00")],
+    )
+    out = export_to_excel([inv], output_path=tmp_path / "out.xlsx")
+    wb = _load(out)
+
+    formulas = [(ws.title, cell.coordinate, cell.value)
+                for ws in wb for row in ws.iter_rows() for cell in row
+                if cell.data_type == "f"]
+    assert not formulas, f"live formulas reached the workbook: {formulas}"
+
+    ws = wb["Invoice Summary"]
+    headers = [c.value for c in ws[1]]
+    cell = ws.cell(row=2, column=headers.index("Invoice #") + 1)
+    assert cell.value == payload, "the text itself must not be mangled"

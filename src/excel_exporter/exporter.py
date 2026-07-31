@@ -50,6 +50,9 @@ QUANTITY_KEYS = {"quantity"}
 MONEY_FORMAT = "#,##0.00"
 QTY_FORMAT = "0.###"
 
+# Leading characters Excel reads as the start of a formula.
+_FORMULA_LEADERS = ("=", "+", "-", "@")
+
 # Amber tint for values the extractor could not verify (confidence < 1.0).
 UNVERIFIED_FILL = PatternFill("solid", fgColor="FFEB9C")
 UNVERIFIED_FONT = Font(color="9C6500")
@@ -132,6 +135,14 @@ def _write_data_row(
         cell.fill      = fill
         cell.border    = CELL_BORDER
         cell.alignment = WRAP_ALIGN
+
+        # Text that came out of a PDF is untrusted input. openpyxl stores any
+        # string starting with "=" as a live formula, so an invoice carrying
+        # "=cmd|'/C calc'!A0" in its number field would arrive in the reviewer's
+        # workbook as an executable cell. Force it back to a string; the value
+        # still displays verbatim, it just no longer evaluates.
+        if isinstance(cell.value, str) and cell.value[:1] in _FORMULA_LEADERS:
+            cell.data_type = "s"
 
         # Only tint cells that actually carry a value; a blank field is absent,
         # not unverified. (str(None) is "None", so test the object, not the text.)

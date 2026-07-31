@@ -84,8 +84,24 @@ _CURRENCY_NOISE = re.compile(
     re.IGNORECASE,
 )
 
+_ISO_CODES = ("INR", "USD", "EUR", "GBP", "AED", "SGD", "AUD", "CAD")
 
-def parse_amount(raw: Optional[str]) -> Optional[float]:
+# Every proper fragment of a currency code — "I", "IN", "NR" for INR, and so on.
+# A whole code is ordinary noise; a fragment means a column boundary cut through
+# the token, which is a different problem and needs a different remedy.
+_CODE_FRAGMENTS = sorted(
+    {code[i:] for code in _ISO_CODES for i in range(1, len(code))}
+    | {code[:i] for code in _ISO_CODES for i in range(1, len(code))},
+    key=len, reverse=True,
+)
+_BLED_CODE_EDGE = re.compile(
+    rf"^(?:{'|'.join(_CODE_FRAGMENTS)})(?=[\s\d])\s*"   # "NR 711.41"
+    rf"|\s+(?:{'|'.join(_CODE_FRAGMENTS)})$"            # "35 I"
+    rf"|(?<=\d)(?:{'|'.join(_CODE_FRAGMENTS)})$"        # "23IN"
+)
+
+
+def parse_amount(raw: Optional[str], *, _retry: bool = False) -> Optional[float]:
     """
     Parse a monetary string to a float, or None if it isn't a number.
 
@@ -110,6 +126,22 @@ def parse_amount(raw: Optional[str]) -> Optional[float]:
     # Catch-all for ISO codes not listed above ("NZD 5,000.00").
     cleaned = re.sub(r"\b[A-Z]{3}\b", "", cleaned).strip()
 
+    # OCR glyph repair, and only where the glyph actually touches a digit. This
+    # has to run before any whitespace is removed: pdfplumber bleeds the leading
+    # "I" of the next column's "INR" into the cell beside it, so a quantity of
+    # 35 arrives as "35 I". Collapsing the space first made that I adjacent to a
+    # digit and "repaired" it into 351 — a silent 10x error on 156 of 170 rows.
+    cleaned = re.sub(r"(?<=[0-9])[Oo]|[Oo](?=[0-9])", "0", cleaned)
+    cleaned = re.sub(r"(?<=[0-9])[lI]|[lI](?=[0-9])", "1", cleaned)
+
+    # A space inside a number is noise in exactly two places: after a separator,
+    # where OCR sprinkles it ("567, 758.43"), and between groups of three, which
+    # is how French invoices group thousands ("1 800,00"). Every other space
+    # separates two tokens that were never one number, so it is left in place
+    # for float() below to reject.
+    cleaned = re.sub(r"(?<=[.,])[ \t]+", "", cleaned)
+    cleaned = re.sub(r"(?<=\d)[ \t]+(?=\d{3}(?!\d))", "", cleaned)
+
     # Resolve which separator is the decimal point. The rightmost of the two is
     # the decimal one; a lone separator is decimal only when exactly two digits
     # follow it, otherwise it groups thousands.
@@ -120,30 +152,25 @@ def parse_amount(raw: Optional[str]) -> Optional[float]:
             cleaned = cleaned.replace(".", "").replace(",", ".")
     elif "," in cleaned:
         if re.search(r",\d{2}$", cleaned):
-            cleaned = re.sub(r"\s+", "", cleaned).replace(",", ".")
+            cleaned = cleaned.replace(",", ".")
         else:
             cleaned = cleaned.replace(",", "")
     elif "." in cleaned:
-        if re.search(r"\.\d{2}$", cleaned):
-            cleaned = re.sub(r"\s+", "", cleaned)
-        elif re.search(r"\.\d{3}$", cleaned):
+        if re.search(r"\.\d{3}$", cleaned):
             cleaned = cleaned.replace(".", "")   # 1.234 -> European thousands
-        else:
-            cleaned = re.sub(r"\s+", "", cleaned)
-    else:
-        cleaned = re.sub(r"\s+", "", cleaned)
-
-    # Whitespace is never meaningful inside a number, and OCR sprinkles it after
-    # separators ("567, 758.43"). Strip whatever the branches above left behind.
-    cleaned = re.sub(r"\s+", "", cleaned)
-
-    # OCR glyph repair, only in numeric context.
-    cleaned = re.sub(r"(?<=[0-9])[Oo]|[Oo](?=[0-9])", "0", cleaned)
-    cleaned = re.sub(r"(?<=[0-9])[lI]|[lI](?=[0-9])", "1", cleaned)
 
     try:
         val = float(cleaned)
     except ValueError:
+        # Last resort: a neighbouring column's currency code may have bled across
+        # the cell boundary, leaving "NR 711.41 I" where the invoice reads
+        # "INR 711.41". Retry once with those fragments removed. This can only
+        # turn a rejection into a value — a string that already parsed never
+        # reaches here — so it cannot silently change a correct answer.
+        if not _retry:
+            trimmed = _BLED_CODE_EDGE.sub("", str(raw).strip())
+            if trimmed != str(raw).strip():
+                return parse_amount(trimmed, _retry=True)
         return None
     return -val if negative else val
 

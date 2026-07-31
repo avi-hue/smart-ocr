@@ -165,6 +165,25 @@ def _extract_line_items_from_tables(
         if matched < 2 and not has_description_col:
             continue
 
+        # "Item" is ambiguous: on its own it names the description column, but
+        # beside a real "Description" it is the row number. Decide once, before
+        # mapping, because the loop below is first-match-wins — an "Item" column
+        # at index 0 used to claim `description` and the actual descriptions were
+        # never mapped at all, exporting a sheet of 1, 2, 3.
+        explicit_desc_col = any(
+            kw in h for h in header_row
+            for kw in ("description", "particular", "product", "service")
+        )
+
+        # Same ambiguity for price: a pharma invoice prints MRP beside Rate, but
+        # only Rate is what the buyer is charged (qty x rate + GST = net amount).
+        # MRP is reference information and still reaches the sheet as its own
+        # column, so nothing is lost by preferring Rate here.
+        explicit_rate_col = any(
+            h == "rate" or ("rate" in h and "tax" not in h and "%" not in h)
+            for h in header_row
+        )
+
         # Build column index map — covers all labels used across every invoice profile
         col_map: Dict[str, int] = {}
         for idx, header in enumerate(header_row):
@@ -174,6 +193,7 @@ def _extract_line_items_from_tables(
                 "sr" in header
                 or header in ("no", "no.", "s.no", "s.no.", "#", "line")
                 or (header.startswith("item") and "#" in header)
+                or (header == "item" and explicit_desc_col)
             ):
                 col_map.setdefault("sr_no", idx)
 
@@ -185,7 +205,7 @@ def _extract_line_items_from_tables(
                 or "particular" in header
                 or "product" in header
                 or "service" in header
-                or (header == "item")
+                or (header == "item" and not explicit_desc_col)
             ):
                 col_map.setdefault("description", idx)
 
@@ -229,7 +249,8 @@ def _extract_line_items_from_tables(
                 or ("price" in header and "net" in header)
                 or ("price" in header and "list" in header)
                 or ("price" in header and "item" in header)
-                or header in ("mrp", "rate", "price")
+                or header in ("rate", "price")
+                or (header == "mrp" and not explicit_rate_col)
                 or ("rate" in header and "tax" not in header and "%" not in header)
             ):
                 col_map.setdefault("unit_price", idx)

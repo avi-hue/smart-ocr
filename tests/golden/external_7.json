@@ -11,5 +11,32 @@
     "tax_amount": "298128.66",
     "total_amount": "3279415.27"
   },
-  "line_item_count": 160
+  "line_item_count": 160,
+  "line_items": [
+    {
+      "index": 0,
+      "sr_no": "1",
+      "description": "Construction Material / Fitting Type B - Batch 487",
+      "quantity": "77",
+      "unit_price": "383.54",
+      "line_total": "30861.55"
+    },
+    {
+      "index": 1,
+      "sr_no": "2",
+      "description": "Construction Material / Fitting Type A - Batch 577",
+      "quantity": "18",
+      "unit_price": "769.10",
+      "line_total": "13705.36"
+    },
+    {
+      "index": -1,
+      "sr_no": "160",
+      "description": "Construction Material / Fitting Type B - Batch 114",
+      "quantity": "27",
+      "unit_price": "135.19",
+      "line_total": "3814.38"
+    }
+  ],
+  "line_item_note": "Total Amount per line is GST-inclusive, so the item column sums to the amount due, not the subtotal."
 }
