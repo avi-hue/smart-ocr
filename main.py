@@ -93,6 +93,9 @@ def process_file(file_path: Path, extractor_mode: str = "local") -> ExtractedInv
     avg_conf = None
     tables = []
     is_scanned = True
+    # Kept apart from full_text: a mixed PDF's scanned pages have no pdfplumber
+    # tables, so their line items have to be parsed from this text alone.
+    ocr_text = ""
 
     if file_path.suffix.lower() == ".pdf":
         # Step 1: Classify pages
@@ -180,6 +183,7 @@ def process_file(file_path: Path, extractor_mode: str = "local") -> ExtractedInv
                 text=full_text,
                 source_file=file_path,
                 tables=tables,
+                ocr_text=ocr_text if tables else None,
             )
     else:
         log.info("Using Local Regex/Spatial Extractor.")
@@ -187,6 +191,9 @@ def process_file(file_path: Path, extractor_mode: str = "local") -> ExtractedInv
             text=full_text,
             source_file=file_path,
             tables=tables,
+            # Only needed when the document also has native pages: without
+            # tables the text parser already reads the whole document.
+            ocr_text=ocr_text if tables else None,
         )
 
     # Attach OCR confidence

@@ -458,14 +458,84 @@ _GSTIN = re.compile(r"\b[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b")
 _PAN = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 
 
+# Both numbers have a fixed grammar, which is what makes them repairable after
+# OCR: d = digit, L = letter, X = either, Z = the literal Z a GSTIN always
+# carries in position 14.
+_GSTIN_SHAPE = "ddLLLLLddddLXZX"
+_PAN_SHAPE = "LLLLLddddL"
+
+# Glyphs Tesseract swaps in each direction. Only applied where the grammar says
+# which one it must be, so there is no guessing involved.
+_AS_DIGIT = str.maketrans({"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1",
+                           "S": "5", "B": "8", "Z": "2", "G": "6"})
+_AS_LETTER = str.maketrans({"0": "O", "1": "I", "5": "S", "8": "B", "2": "Z",
+                            "6": "G"})
+
+_GSTIN_LABELLED = re.compile(r"(?i)\bGSTIN\b[^A-Z0-9]{0,4}([A-Z0-9]{15})\b")
+_PAN_LABELLED = re.compile(r"(?i)\bPAN\b[^A-Z0-9]{0,4}([A-Z0-9]{10})\b")
+
+
+def _repair_to_shape(token: str, shape: str) -> Optional[str]:
+    """
+    Force a token into a fixed identifier grammar, or None if it can't be.
+
+    A GSTIN reads "13YQNFL3914I6ZB", and Tesseract renders that I as a 1. The
+    strict pattern then matches nothing and the field comes back empty on every
+    scanned invoice — even though the position is required to be a letter, so
+    what the character must be is not in doubt.
+    """
+    token = token.strip().upper()
+    if len(token) != len(shape):
+        return None
+
+    out = []
+    for char, kind in zip(token, shape):
+        if kind == "d":
+            char = char.translate(_AS_DIGIT)
+            if not char.isdigit():
+                return None
+        elif kind == "L":
+            char = char.translate(_AS_LETTER)
+            if not char.isalpha():
+                return None
+        elif kind == "Z":
+            # Position 14 of a GSTIN is always Z; a 2 there is a misread Z.
+            char = "Z" if char in ("Z", "2") else char
+            if char != "Z":
+                return None
+        elif not char.isalnum():
+            return None
+        out.append(char)
+    return "".join(out)
+
+
 def resolve_gstin(text: str) -> Resolved:
     m = _GSTIN.search(text or "")
-    return Resolved(m.group(0), CONF_RECONCILED, "shape:gstin") if m else Resolved()
+    if m:
+        return Resolved(m.group(0), CONF_RECONCILED, "shape:gstin")
+
+    # Nothing matched cleanly: fall back to the labelled token and repair it.
+    # The label anchors the guess, and the value still has to satisfy the whole
+    # grammar afterwards, so this can't invent an identifier out of prose.
+    labelled = _GSTIN_LABELLED.search(text or "")
+    if labelled:
+        repaired = _repair_to_shape(labelled.group(1), _GSTIN_SHAPE)
+        if repaired and _GSTIN.match(repaired):
+            return Resolved(repaired, CONF_DERIVED, "shape:gstin+ocr-repair")
+    return Resolved()
 
 
 def resolve_pan(text: str) -> Resolved:
     m = _PAN.search(text or "")
-    return Resolved(m.group(0), CONF_RECONCILED, "shape:pan") if m else Resolved()
+    if m:
+        return Resolved(m.group(0), CONF_RECONCILED, "shape:pan")
+
+    labelled = _PAN_LABELLED.search(text or "")
+    if labelled:
+        repaired = _repair_to_shape(labelled.group(1), _PAN_SHAPE)
+        if repaired and _PAN.match(repaired):
+            return Resolved(repaired, CONF_DERIVED, "shape:pan+ocr-repair")
+    return Resolved()
 
 
 # Currency: an explicit ISO code beats a symbol, and "$" is disambiguated by any

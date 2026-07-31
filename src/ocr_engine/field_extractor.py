@@ -149,10 +149,7 @@ def _extract_line_items_from_tables(
     'description', 'qty', 'amount', 'price', etc.
     """
     items: List[LineItem] = []
-    HEADER_KEYWORDS = {"description", "item", "particulars", "qty", "quantity",
-                       "amount", "price", "total", "rate", "hsn", "sac",
-                       "cgst", "sgst", "vat", "gst", "discount", "mrp", "product", "model",
-                       "date", "charge", "charges", "credit", "credits", "reference", "activity", "folio"}
+    HEADER_KEYWORDS = ITEM_HEADER_KEYWORDS
 
     for table in tables:
         if not table or len(table) < 2:
@@ -347,72 +344,326 @@ def clean_numeric(val: Optional[str]) -> Optional[str]:
 # Improved number pattern that prevents matching across separate columns
 NUMBER_PATTERN = r"(?:\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d{3})+(?:,\d+)?|\d+(?:\s\d{3})+(?:[\.,]\d+)?|\d+(?:[\.,]\d+)?)"
 
+# Words that mark a row as an item-table header. Both extraction paths share
+# this one vocabulary: a pdfplumber table and an OCR'd line of text are two
+# renderings of the same header, and when the lists drifted apart the OCR path
+# stopped recognising perfectly legible tables — a "Product/Service ... Unit
+# Price ... Final Amt" header matched nothing, so the document exported with no
+# line items at all.
+ITEM_HEADER_KEYWORDS = {
+    "description", "item", "particulars", "product", "service", "model",
+    "qty", "quantity", "units", "unit", "pack",
+    "amount", "amt", "price", "total", "rate", "mrp", "worth",
+    "hsn", "sac", "cgst", "sgst", "igst", "vat", "gst", "discount", "disc",
+    "date", "charge", "charges", "credit", "credits", "reference",
+    "activity", "folio", "batch",
+}
+
+# Column names invoice item tables actually use. Sorted longest-first at import
+# so "unit price" wins over "price" and "tax amt" over "amt".
+_COLUMN_PHRASES = sorted(
+    [
+        "hsn/sac", "hsn / sac", "hsn", "sac",
+        "qty ordered", "quantity", "qty", "units", "unit",
+        "unit price", "unit rate", "list price", "net price", "item price",
+        "mrp", "rate", "price", "pack", "batch",
+        "disc. %", "disc %", "disc.%", "disc%", "discount %", "discount",
+        "disc. amt", "disc amt",
+        "tax rate", "tax %", "tax amt", "tax amount",
+        "cgst rate", "cgst amt", "cgst amount", "cgst %", "cgst",
+        "sgst rate", "sgst amt", "sgst amount", "sgst %", "sgst",
+        "igst amt", "igst amount", "igst", "gst%", "gst %", "gst amt",
+        "gst amount", "gst",
+        "vat [%]", "vat %", "vat amount", "vat amt", "vat",
+        "net worth", "net amount", "net amt", "net",
+        "gross worth", "gross amount", "gross total", "gross",
+        "final amt", "final amount", "line total", "total amount", "total amt",
+        "amount", "amt", "total", "worth",
+        "uom", "um", "pcs", "each",
+    ],
+    key=len, reverse=True,
+)
+
+
 def parse_header_columns(header_line: str) -> List[str]:
+    """
+    Split an item-table header into the columns that follow the description.
+
+    OCR text has no column geometry — "Units List Price Disc. % Tax % Tax Amt"
+    arrives single-spaced — so the split is by vocabulary rather than by
+    whitespace, matching the longest known column name at each position. The
+    previous pass scanned for concepts independently and returned whichever
+    matched, which silently lost "Disc. %" and "Tax %" and reported one column
+    for both "Tax Amt" and "Final Amt". Every dropped column shifts the value
+    mapping one place to the left, so a header this parser mis-splits produces
+    line items with the wrong numbers in the wrong fields.
+    """
     lower = header_line.lower()
-    desc_keywords = ["description", "item", "particulars", "product", "service"]
     pos = -1
-    for kw in desc_keywords:
-        pos = lower.find(kw)
-        if pos != -1:
-            pos += len(kw)
+    for kw in ("description", "particulars", "product", "service", "item"):
+        found = lower.find(kw)
+        if found != -1:
+            pos = found + len(kw)
             break
     if pos == -1:
         return []
-    
-    text_to_right = header_line[pos:].strip()
-    if not text_to_right:
+
+    # A description column may be a compound like "Product/Service"; take the
+    # rest of that word with it rather than leaving "/Service" as a column.
+    while pos < len(header_line) and not header_line[pos].isspace():
+        pos += 1
+
+    text = header_line[pos:].strip()
+    if not text:
         return []
-        
-    cols = [c.strip() for c in re.split(r"\s{2,}", text_to_right) if c.strip()]
-    if len(cols) <= 1:
-        # Concept counting logic for single-spaced headers
-        concepts = [
-            ("hsn_sac", [r'hsn\s*/\s*sac', r'hsn', r'sac']),
-            ("net_price", [r'unit\s+price', r'net\s+price', r'list\s+price', r'item\s+price']),
-            ("net_worth", [r'net\s+worth', r'net\s+amount', r'net\s+amt']),
-            ("gross_worth", [r'gross\s+worth', r'gross\s+amount', r'gross\s+total']),
-            ("tax_rate", [r'tax\s+rate', r'tax\s+amount', r'cgst\s+rate', r'sgst\s+rate', r'cgst\s+amount', r'sgst\s+amount', r'vat\s+amount', r'vat\s+\[%\]', r'vat']),
-            ("quantity", [r'qty', r'quantity', r'units', r'unit']),
-            ("um", [r'\bum\b', r'\buom\b', r'\bpcs\b', r'\beach\b']),
-            ("price", [r'price']),
-            ("rate", [r'rate']),
-            ("net", [r'net']),
-            ("gross", [r'gross']),
-            ("total", [r'total']),
-            ("amount", [r'amount', r'amt']),
-            ("worth", [r'worth'])
-        ]
-        
-        matched_spans = []
-        tr_lower = text_to_right.lower()
-        for concept_name, patterns in concepts:
-            for pattern in patterns:
-                for match in re.finditer(pattern, tr_lower):
-                    start, end = match.span()
-                    if not any(max(start, s) < min(end, e) for s, e, _ in matched_spans):
-                        matched_spans.append((start, end, text_to_right[start:end].strip()))
-                        
-        matched_spans.sort(key=lambda x: x[0])
-        return [name for _, _, name in matched_spans]
-        
+
+    low = text.lower()
+    cols: List[str] = []
+    i = 0
+    while i < len(text):
+        # Skip separators and OCR debris between columns ("Units __List Price").
+        if not (text[i].isalnum() or text[i] in "%#"):
+            i += 1
+            continue
+
+        match = None
+        for phrase in _COLUMN_PHRASES:
+            if not low.startswith(phrase, i):
+                continue
+            end = i + len(phrase)
+            # Don't match a prefix of a longer word: "rate" inside "rated".
+            if end < len(text) and text[end].isalnum():
+                continue
+            match = text[i:end]
+            i = end
+            break
+
+        if match is None:
+            start = i
+            while i < len(text) and not text[i].isspace():
+                i += 1
+            match = text[start:i]
+
+        match = match.strip()
+        if match and re.search(r"[A-Za-z%]", match):
+            cols.append(match)
+
     return cols
 
+_BARE_LABEL_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9 .#/&'-]{1,28}):$")
+
+
+def rejoin_split_label_columns(text: str) -> str:
+    """
+    Reunite labels with their values when OCR reads a two-column header
+    downwards instead of across.
+
+    An invoice printing
+
+        Invoice Date: 22/06/2024        Due Date: 29/08/2024
+
+    comes back from Tesseract as four lines — both labels, then both values.
+    Resolution binds a label to a value on the same line (deliberately: a
+    "TAX INVOICE" banner must not capture the line below it), so every field in
+    a collapsed block was lost. A run of two or more bare labels followed by
+    exactly as many values is the signature of that collapse, and the pairing is
+    positional, exactly as it was on the page.
+    """
+    lines = text.split("\n")
+    # Work over the non-blank lines only: Tesseract leaves a blank line between
+    # each collapsed column, which would otherwise break up the run.
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    rewritten: Dict[int, Optional[str]] = {}
+
+    p = 0
+    while p < len(filled):
+        labels = []
+        q = p
+        while q < len(filled):
+            m = _BARE_LABEL_LINE.match(lines[filled[q]].strip())
+            if not m:
+                break
+            labels.append(m.group(1))
+            q += 1
+
+        # One bare label is ordinary ("Bill To:" above an address block). Two or
+        # more in a row is a collapsed row of columns.
+        if len(labels) >= 2:
+            values, r = [], q
+            while r < len(filled) and len(values) < len(labels):
+                stripped = lines[filled[r]].strip()
+                if _BARE_LABEL_LINE.match(stripped):
+                    break
+                values.append(stripped)
+                r += 1
+            if len(values) == len(labels):
+                for n, (label, value) in enumerate(zip(labels, values)):
+                    rewritten[filled[p + n]] = f"{label}: {value}"
+                for consumed in range(q, r):
+                    rewritten[filled[consumed]] = None
+                p = r
+                continue
+
+        p += 1
+
+    if not rewritten:
+        return text
+    return "\n".join(
+        rewritten.get(i, line) for i, line in enumerate(lines)
+        if rewritten.get(i, line) is not None
+    )
+
+
+_PERCENT_TOKEN = re.compile(r"^[\d.,]+\s*%$")
+_INT_TOKEN = re.compile(r"^\d{1,9}$")
+
+# What kind of value each field is printed as. Used to align a row's values to
+# the header when OCR has dropped a column name.
+_FIELD_KINDS = {
+    "hsn_sac_code": "int",
+    "quantity": "int",
+    "tax_rate": "percent", "cgst_rate": "percent", "sgst_rate": "percent",
+    "discount": "percent",
+    "unit_price": "money", "line_total": "money", "tax_amount": "money",
+    "cgst_amount": "money", "sgst_amount": "money",
+}
+
+
+def _token_kind(token: str) -> str:
+    t = token.strip()
+    if _PERCENT_TOKEN.match(t):
+        return "percent"
+    if _INT_TOKEN.match(t):
+        return "int"
+    return "money"
+
+
+def _kind_score(field: Optional[str], token: str) -> float:
+    """How well a value fits a column. Percentages are the strongest signal."""
+    expected = _FIELD_KINDS.get(field or "", None)
+    actual = _token_kind(token)
+    if expected is None:
+        return 0.0
+    if expected == actual:
+        return 2.0
+    # A price printed without a currency symbol reads as a bare integer, so
+    # money/int confusion is cheap. Everything else is a real mismatch.
+    if {expected, actual} == {"money", "int"}:
+        return 0.5
+    return -2.0
+
+
+def align_tokens_to_columns(
+    header_cols: List[str], tokens: List[str]
+) -> List[tuple[Optional[str], str]]:
+    """
+    Pair a row's trailing values with the header columns they belong to.
+
+    OCR drops short header words: a table printed as
+    "Description HSN/SAC Qty Unit Price Tax Rate Tax Amt Total" is read as
+    "Description HSN/SAC Unit Price Tax Rate Tax Amt", four names for six
+    values. Mapping them in order then puts a percentage in the price field and
+    loses the line total entirely, and the row is discarded as unparseable.
+
+    So values are aligned to columns by the shape each one has — a percentage
+    belongs to a rate column, not a price — allowing either side to skip where
+    the other has nothing to match. Returns (field_name_or_None, token) pairs in
+    row order.
+    """
+    fields = [map_col_name_to_field(c) for c in header_cols]
+    n, m = len(fields), len(tokens)
+    if not m:
+        return []
+    if not n:
+        return [(None, t) for t in tokens]
+
+    NEG = float("-inf")
+    # best[i][j] = score of aligning the first i columns with the first j tokens
+    best = [[NEG] * (m + 1) for _ in range(n + 1)]
+    back = [[None] * (m + 1) for _ in range(n + 1)]
+    best[0][0] = 0.0
+    for i in range(n + 1):
+        for j in range(m + 1):
+            if best[i][j] == NEG:
+                continue
+            if i < n and j < m:  # pair column i with token j
+                s = best[i][j] + _kind_score(fields[i], tokens[j])
+                if s > best[i + 1][j + 1]:
+                    best[i + 1][j + 1], back[i + 1][j + 1] = s, "pair"
+            if i < n:            # column with no value on this row
+                s = best[i][j] - 1.0
+                if s > best[i + 1][j]:
+                    best[i + 1][j], back[i + 1][j] = s, "col"
+            if j < m:            # value whose column name OCR lost
+                # Leaving a value unmatched costs slightly more the further left
+                # it sits. Two alignments often score the same, and this settles
+                # them toward the reading that keeps the leading values (item
+                # code, quantity) in place and lets the trailing ones fall to the
+                # conventions below — which is where the dropped headers were.
+                s = best[i][j] - 1.0 - 0.01 * (m - 1 - j)
+                if s > best[i][j + 1]:
+                    best[i][j + 1], back[i][j + 1] = s, "tok"
+
+    pairs: List[tuple[Optional[str], str]] = []
+    i, j = n, m
+    while j > 0:
+        step = back[i][j]
+        if step == "pair":
+            pairs.append((fields[i - 1], tokens[j - 1]))
+            i, j = i - 1, j - 1
+        elif step == "tok":
+            pairs.append((None, tokens[j - 1]))
+            j -= 1
+        else:
+            i -= 1
+    pairs.reverse()
+    return pairs
+
+
 def map_col_name_to_field(col_name: str) -> Optional[str]:
-    name = col_name.lower()
+    """
+    Map one parsed column name onto a LineItem field.
+
+    Order matters, because the names overlap: "Disc. %" carries a percent sign
+    but is not a tax rate, "Unit Price" contains "unit" but is not a quantity,
+    and "Tax Amt" is an amount but not the line total. Testing the specific
+    names before the generic ones is what keeps each value in its own field.
+    """
+    name = col_name.lower().strip()
+
+    if "hsn" in name or "sac" in name:
+        return "hsn_sac_code"
+
+    # Discount before anything percent-based: "Disc. %" is not a tax rate.
+    if "disc" in name:
+        return "discount"
+
+    if name in ("qty", "quantity", "units", "unit", "qty ordered", "nos", "no of units"):
+        return "quantity"
     if "qty" in name or "quantity" in name:
         return "quantity"
-    if "unit price" in name or "net price" in name or "price" in name or "rate" in name:
+
+    if "cgst" in name:
+        return "cgst_amount" if ("amt" in name or "amount" in name) else "cgst_rate"
+    if "sgst" in name:
+        return "sgst_amount" if ("amt" in name or "amount" in name) else "sgst_rate"
+
+    if "tax" in name or "gst" in name or "vat" in name:
+        return "tax_amount" if ("amt" in name or "amount" in name) else "tax_rate"
+
+    # Price columns. "Unit Rate" and "Rate" are the transacted price; a bare
+    # "%" column with no tax word is still a rate of some kind, not a price.
+    if "price" in name or name in ("rate", "unit rate", "mrp"):
         if "worth" in name or "amount" in name or "total" in name:
             return None
         return "unit_price"
-    if "vat" in name or "tax" in name or "gst" in name or "%" in name:
-        if "amount" in name or "amt" in name:
-            return "tax_amount"
+
+    if "%" in name:
         return "tax_rate"
-    if "gross" in name or "total" in name or "amount" in name or "amt" in name:
+
+    if any(kw in name for kw in ("total", "amount", "amt", "worth", "net", "gross", "final")):
         return "line_total"
-    if "hsn" in name or "sac" in name:
-        return "hsn_sac_code"
+
     return None
 
 def _extract_line_items_from_ocr_text(text: str) -> List[LineItem]:
@@ -427,8 +678,9 @@ def _extract_line_items_from_ocr_text(text: str) -> List[LineItem]:
     max_tail_tokens = 4
     header_cols = []
     
-    # Standard keywords to find start of table
-    start_keywords = ["items", "item", "description", "qty", "quantity", "net price", "net worth", "gross worth", "particulars", "rate", "amount", "charge", "charges", "credit", "credits", "date", "reference"]
+    # Same vocabulary the table path uses, so an OCR'd header and a pdfplumber
+    # header are recognised as the same thing.
+    start_keywords = sorted(ITEM_HEADER_KEYWORDS)
     # Standard keywords to find end of table / start of summary
     end_keywords = ["summary", "subtotal", "total", "grand total", "amount payable", "amount due", "vat [", "vat%", "tax amount", "balance due"]
 
@@ -437,18 +689,28 @@ def _extract_line_items_from_ocr_text(text: str) -> List[LineItem]:
         
         if not in_table:
             matched_start = sum(1 for kw in start_keywords if kw in lower_line)
-            has_desc = any(kw in lower_line for kw in ["description", "particulars", "item", "charges"])
+            has_desc = any(kw in lower_line for kw in
+                           ["description", "particulars", "item", "charges",
+                            "product", "service"])
             if matched_start >= 2 or (matched_start >= 1 and has_desc) or (len(lower_line) < 15 and "items" in lower_line):
                 in_table = True
                 header_cols = parse_header_columns(line)
-                max_tail_tokens = len(header_cols) if header_cols else 4
+                # Allow a couple of values beyond the named columns: OCR drops
+                # short header words ("Qty", "Total") far more often than it
+                # drops the figures underneath them, and the alignment step
+                # decides which value belongs where.
+                max_tail_tokens = len(header_cols) + 2 if header_cols else 6
                 continue
         else:
             # If we find a line inside the table section that contains key header terms,
             # re-evaluate the columns count and skip processing it as a line item
             if any(kw in lower_line for kw in ["description", "particulars", "net price"]):
                 header_cols = parse_header_columns(line)
-                max_tail_tokens = len(header_cols) if header_cols else 4
+                # Allow a couple of values beyond the named columns: OCR drops
+                # short header words ("Qty", "Total") far more often than it
+                # drops the figures underneath them, and the alignment step
+                # decides which value belongs where.
+                max_tail_tokens = len(header_cols) + 2 if header_cols else 6
                 continue
 
             # Extract tokens to see if we hit a summary line
@@ -530,20 +792,40 @@ def _extract_line_items_from_ocr_text(text: str) -> List[LineItem]:
                 
             item.extra_fields["Description"] = desc
             
-            # Map using header columns alignment
-            for col_idx, token in enumerate(tokens):
-                if col_idx < len(header_cols):
-                    col_name = header_cols[col_idx]
-                    field_name = map_col_name_to_field(col_name)
-                    clean_val = clean_numeric(token)
-                    
-                    if field_name:
-                        setattr(item, field_name, clean_val)
-                    
-                    # Store ALL fields in extra_fields in raw order
-                    clean_header = col_name.strip().title()
-                    if re.match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_header) and not re.search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_header):
-                        item.extra_fields[clean_header] = clean_val
+            # Map values to columns by shape, so a header word OCR dropped
+            # doesn't shift every value into the wrong field.
+            aligned = align_tokens_to_columns(header_cols, tokens)
+            field_to_header = {}
+            for col in header_cols:
+                fname = map_col_name_to_field(col)
+                if fname:
+                    field_to_header.setdefault(fname, col)
+
+            unmapped: List[str] = []
+            for field_name, token in aligned:
+                clean_val = clean_numeric(token)
+                if not field_name:
+                    unmapped.append(clean_val)
+                    continue
+                setattr(item, field_name, clean_val)
+                clean_header = field_to_header.get(field_name, field_name).strip().title()
+                if re.match(r"^[A-Za-z0-9\s\.\-/#]{2,30}$", clean_header) and not re.search(r"(?i)^(invoice|date|fd7|mhl|page)", clean_header):
+                    item.extra_fields[clean_header] = clean_val
+
+            # Two conventions every invoice layout follows, used only to place
+            # values whose column name OCR lost: the rightmost money figure on
+            # an item row is the line amount, and a bare count sitting between
+            # the item code and the prices is the quantity.
+            if unmapped:
+                if not item.line_total:
+                    money = [t for t in unmapped if _token_kind(t) != "percent"]
+                    if money:
+                        item.line_total = money[-1]
+                        unmapped.remove(money[-1])
+                if not item.quantity:
+                    counts = [t for t in unmapped if _token_kind(t) == "int"]
+                    if counts:
+                        item.quantity = counts[0]
             
             if item.quantity or item.line_total or item.unit_price:
                 # Row validation to identify description continuations vs standalone items
@@ -832,6 +1114,7 @@ def extract_invoice_fields(
     text: str,
     source_file: str | Path,
     tables: list | None = None,
+    ocr_text: str | None = None,
 ) -> ExtractedInvoice:
     """
     Extract all structured invoice fields from raw text.
@@ -840,11 +1123,16 @@ def extract_invoice_fields(
         text:        Raw text (from pdfplumber or Tesseract).
         source_file: Path to the original PDF (for reference).
         tables:      Optional list of pdfplumber tables for line-item extraction.
+        ocr_text:    The portion of ``text`` that came from OCR'd pages, when the
+                     document has both kinds. Line items on those pages have no
+                     pdfplumber table to be read from, so they are parsed from
+                     this text and appended to the ones the tables gave.
 
     Returns:
         ExtractedInvoice with all matched fields populated.
     """
     source_file = Path(source_file)
+    text = rejoin_split_label_columns(text)
     invoice = ExtractedInvoice(source_file=source_file)
     confidence: Dict[str, float] = {}
     extracted_data = {}
@@ -865,6 +1153,17 @@ def extract_invoice_fields(
     if tables:
         invoice.line_items = _extract_line_items_from_tables(tables)
         log.debug("  line_items          → {} row(s)", len(invoice.line_items))
+
+    if ocr_text and ocr_text.strip():
+        # A mixed PDF has native pages and scanned pages, and its rows are split
+        # across both. pdfplumber sees only the native ones, so the OCR'd pages
+        # are parsed separately and appended — running the text parser over the
+        # whole document instead would re-read the native pages and duplicate
+        # every row it already had from the tables.
+        ocr_items = _extract_line_items_from_ocr_text(rejoin_split_label_columns(ocr_text))
+        if ocr_items:
+            log.debug("  line_items (scanned pages) → {} row(s)", len(ocr_items))
+            invoice.line_items = invoice.line_items + ocr_items
 
     if not invoice.line_items:
         log.info("No line items extracted from tables. Attempting to parse line items from raw text...")
