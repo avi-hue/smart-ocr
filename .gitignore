@@ -10,6 +10,13 @@ env/
 # Project output (Excel reports, logs)
 output/
 
+# Web server runtime artifacts
+jobs/
+web_settings.json
+
+# Scratch / experimental scripts (not part of the pipeline)
+scratch/
+
 # Python cache files
 __pycache__/
 *.pyc

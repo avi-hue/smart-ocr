@@ -17,7 +17,9 @@ Run: python scripts/generate_multiple_samples.py [--count N]
 from __future__ import annotations
 
 import argparse
+import json
 import random
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -290,7 +292,7 @@ def build_invoice(
     buyer_addr: str,
     items: list[tuple],
     currency: str,
-) -> None:
+) -> dict:
 
     sym = CURRENCY_SYMBOL.get(currency, currency)
     hdr_color = colors.HexColor(profile["header_color"])
@@ -425,6 +427,24 @@ def build_invoice(
     doc.build(story)
     print(f"  [OK] {filename}  [{profile['name']}]")
 
+    # Return the answer key. A generator knows exactly what it wrote, so it can
+    # emit ground truth for free; without it, accuracy on these profiles could
+    # only be eyeballed. Totals come from the same accumulators the PDF prints,
+    # so the key can't drift from the document.
+    return {
+        "invoice_number": inv_num,
+        "invoice_date": date_str,
+        "due_date": due_date_str,
+        "purchase_order": po_num,
+        "vendor_gstin": vendor_gstin,
+        "vendor_pan": vendor_pan,
+        "currency": currency,
+        "subtotal": f"{subtotal:.2f}" if tax_total > 0 else None,
+        "tax_amount": f"{tax_total:.2f}" if tax_total > 0 else None,
+        "total_amount": f"{grand_total:.2f}",
+        "line_item_count": len(items),
+    }
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Entry point
@@ -434,7 +454,22 @@ def main():
     parser = argparse.ArgumentParser(description="Generate diverse invoice PDF samples.")
     parser.add_argument("--count", type=int, default=6,
                         help="Number of PDFs to generate (default: 6, one per profile)")
+    parser.add_argument("--output-dir", default=None,
+                        help="Where to write the PDFs (default: data/samples)")
+    parser.add_argument("--golden-dir", default=None,
+                        help="Also write a ground-truth JSON per PDF, in the "
+                             "tests/golden schema, for accuracy scoring")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Seed the RNG so a run is reproducible")
     args = parser.parse_args()
+
+    if args.seed is not None:
+        random.seed(args.seed)
+
+    global OUTPUT_DIR
+    if args.output_dir:
+        OUTPUT_DIR = Path(args.output_dir).resolve()
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     n = args.count
     # Ensure every profile appears at least once; extras cycle randomly
@@ -444,6 +479,9 @@ def main():
     random.shuffle(profile_cycle)
 
     print(f"\nGenerating {n} diverse invoice PDF(s) -> {OUTPUT_DIR}\n")
+    golden_dir = Path(args.golden_dir).resolve() if args.golden_dir else None
+    if golden_dir:
+        golden_dir.mkdir(parents=True, exist_ok=True)
 
     start_date = datetime(2024, 1, 1)
 
@@ -482,13 +520,55 @@ def main():
             for _ in range(random.randint(4, 10))
         ]
 
-        build_invoice(
+        truth = build_invoice(
             filename, profile, inv_num, date_str, due_date_str, po_num,
             vendor, vendor_addr, vendor_gstin, vendor_pan,
             buyer, buyer_addr, items, currency,
         )
 
+        if golden_dir:
+            _write_golden(golden_dir, filename, profile, inv_date, truth)
+
     print(f"\nDone. {n} PDFs written to: {OUTPUT_DIR}")
+    if golden_dir:
+        print(f"Ground truth written to: {golden_dir}")
+
+
+def _write_golden(golden_dir: Path, filename: str, profile: dict,
+                  inv_date: datetime, truth: dict) -> None:
+    """
+    Write the answer key in the same schema as tests/golden/, expressed as the
+    values that survive normalization (ISO dates, "Net N" resolved against the
+    invoice date) so it can be compared with the pipeline's actual output.
+    """
+    fields: dict[str, str] = {}
+
+    for key in ("invoice_number", "purchase_order", "vendor_gstin",
+                "vendor_pan", "currency", "subtotal", "tax_amount",
+                "total_amount"):
+        if truth.get(key):
+            fields[key] = truth[key]
+
+    fields["invoice_date"] = inv_date.strftime("%Y-%m-%d")
+
+    due = truth.get("due_date")
+    if due:
+        net = re.match(r"(?i)net\s*(\d+)$", due)
+        if net:
+            fields["due_date"] = (
+                inv_date + timedelta(days=int(net.group(1)))
+            ).strftime("%Y-%m-%d")
+        else:
+            fields["due_date"] = datetime.strptime(due, "%d/%m/%Y").strftime("%Y-%m-%d")
+
+    spec = {
+        "source": (OUTPUT_DIR / filename).as_posix(),
+        "note": f"Generated sample, profile '{profile['name']}'.",
+        "fields": fields,
+        "line_item_count": truth["line_item_count"],
+    }
+    out = golden_dir / (Path(filename).stem + ".json")
+    out.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

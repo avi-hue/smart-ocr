@@ -57,7 +57,8 @@ REQUIRED_PACKAGES = {
     "dotenv"        : "python-dotenv",
     "loguru"        : "loguru",
     "tqdm"          : "tqdm",
-    "streamlit"     : "streamlit",
+    "flask"         : "Flask",
+    "google.genai"  : "google-genai",
 }
 
 def check_packages():

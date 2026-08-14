@@ -1,0 +1,44 @@
+{
+  "source": "data/samples/external/external_9.pdf",
+  "note": "Indian pharma GST invoice, 8 pages. 'Total Taxable Value' is the subtotal; 'Total Invoice Value' is the grand total. The PO number's label is split across two lines.",
+  "fields": {
+    "invoice_number": "MHL/HYD/2026/6601",
+    "invoice_date": "2026-06-25",
+    "purchase_order": "PO-MHL-2026-82",
+    "vendor_gstin": "36AAAFM0021G1ZS",
+    "vendor_pan": "AAAFM0021G",
+    "currency": "INR",
+    "subtotal": "3117164.35",
+    "tax_amount": "374059.72",
+    "total_amount": "3491224.07"
+  },
+  "line_item_count": 170,
+  "line_items": [
+    {
+      "index": 0,
+      "description": "Omeprazole 20mg Batch: B2726",
+      "hsn_sac_code": "3004909",
+      "quantity": "35",
+      "unit_price": "547.24",
+      "tax_amount": "3447.61",
+      "line_total": "22601.01"
+    },
+    {
+      "index": 1,
+      "description": "Cetirizine 10mg Batch: D6626",
+      "quantity": "97",
+      "unit_price": "700.37",
+      "tax_amount": "8152.31",
+      "line_total": "76088.20"
+    },
+    {
+      "index": -1,
+      "description": "Atorvastatin 10mg Batch: D7826",
+      "quantity": "13",
+      "unit_price": "580.75",
+      "tax_amount": "815.37",
+      "line_total": "7610.14"
+    }
+  ],
+  "line_item_note": "Rate, not MRP, is the transacted unit price. Cells carry bled 'INR' fragments ('35 I')."
+}

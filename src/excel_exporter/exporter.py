@@ -10,6 +10,7 @@ Uses openpyxl for styling (header colors, borders, auto column widths).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import List
 
@@ -36,6 +37,25 @@ CELL_BORDER   = Border(
     top=BORDER_SIDE,  bottom=BORDER_SIDE,
 )
 WRAP_ALIGN    = Alignment(wrap_text=True, vertical="top")
+
+# Column keys (shared by both sheets) whose values are monetary/numeric and
+# should be written as real numbers so Excel can SUM/sort them. Keys match the
+# canonical dataclass attribute names used on both the Summary and Line Items
+# sheets. Percentages (tax_rate, cgst_rate, …) stay as text.
+AMOUNT_KEYS = {
+    "subtotal", "tax_amount", "total_amount",
+    "unit_price", "discount", "line_total", "cgst_amount", "sgst_amount",
+}
+QUANTITY_KEYS = {"quantity"}
+MONEY_FORMAT = "#,##0.00"
+QTY_FORMAT = "0.###"
+
+# Leading characters Excel reads as the start of a formula.
+_FORMULA_LEADERS = ("=", "+", "-", "@")
+
+# Amber tint for values the extractor could not verify (confidence < 1.0).
+UNVERIFIED_FILL = PatternFill("solid", fgColor="FFEB9C")
+UNVERIFIED_FONT = Font(color="9C6500")
 
 # Column order for Summary sheet
 SUMMARY_COLUMNS = [
@@ -93,8 +113,21 @@ def _write_header(ws, columns: list[tuple[str, str]]) -> None:
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
 
-def _write_data_row(ws, row_idx: int, data: dict, columns: list[tuple[str, str]]) -> None:
-    """Write a single data row with alternating background."""
+def _write_data_row(
+    ws,
+    row_idx: int,
+    data: dict,
+    columns: list[tuple[str, str]],
+    confidence: dict | None = None,
+) -> None:
+    """
+    Write a single data row with alternating background.
+
+    ``confidence`` maps field name -> 0.0-1.0. Values the extractor could not
+    prove (a total that didn't reconcile, a field taken on label score alone)
+    are tinted amber so a reviewer can find the handful of cells worth checking
+    instead of trusting or re-keying the whole sheet.
+    """
     fill = ALT_ROW_FILL if row_idx % 2 == 0 else PatternFill()
     for col_idx, (key, _) in enumerate(columns, start=1):
         value = data.get(key, "")
@@ -102,7 +135,33 @@ def _write_data_row(ws, row_idx: int, data: dict, columns: list[tuple[str, str]]
         cell.fill      = fill
         cell.border    = CELL_BORDER
         cell.alignment = WRAP_ALIGN
-        
+
+        # Text that came out of a PDF is untrusted input. openpyxl stores any
+        # string starting with "=" as a live formula, so an invoice carrying
+        # "=cmd|'/C calc'!A0" in its number field would arrive in the reviewer's
+        # workbook as an executable cell. Force it back to a string; the value
+        # still displays verbatim, it just no longer evaluates.
+        if isinstance(cell.value, str) and cell.value[:1] in _FORMULA_LEADERS:
+            cell.data_type = "s"
+
+        # Only tint cells that actually carry a value; a blank field is absent,
+        # not unverified. (str(None) is "None", so test the object, not the text.)
+        if confidence is not None and value is not None and str(value).strip():
+            conf = confidence.get(key)
+            if conf is not None and conf < 1.0:
+                cell.fill = UNVERIFIED_FILL
+                cell.font = UNVERIFIED_FONT
+
+        # Write monetary/numeric columns as real numbers so Excel can SUM/sort.
+        # Values that aren't clean numbers (e.g. "10%", blanks) stay as text.
+        if (key in AMOUNT_KEYS or key in QUANTITY_KEYS) and isinstance(value, str) and value.strip():
+            try:
+                cell.value = float(value)
+                cell.number_format = MONEY_FORMAT if key in AMOUNT_KEYS else QTY_FORMAT
+                cell.alignment = Alignment(horizontal="right", vertical="top")
+            except ValueError:
+                pass
+
         # Flag low OCR confidence with red fill
         if key == "ocr_confidence" and isinstance(value, str) and value.endswith("%"):
             try:
@@ -137,21 +196,21 @@ def _build_dynamic_columns(base_columns: List[tuple], data_list: List[dict]) -> 
     if not data_list:
         return base_columns
 
-    # Collect all keys present across all dicts
-    all_keys = set()
-    for d in data_list:
-        all_keys.update(d.keys())
-
     # Map existing base keys
     base_keys = {k for k, v in base_columns}
 
-    # Append new keys
+    # Append new keys in first-seen (insertion) order so the column layout is
+    # deterministic across runs. Using a set here would shuffle the trailing
+    # extra columns between otherwise-identical exports.
+    seen = set(base_keys)
     extra_cols = []
-    for k in all_keys:
-        if k not in base_keys:
-            # Format title e.g. "salesperson_name" -> "Salesperson Name"
-            extra_cols.append((k, k.replace("_", " ").title()))
-    
+    for d in data_list:
+        for k in d.keys():
+            if k not in seen:
+                seen.add(k)
+                # Format title e.g. "salesperson_name" -> "Salesperson Name"
+                extra_cols.append((k, str(k).replace("_", " ").title()))
+
     full_columns = base_columns + extra_cols
 
     # Prune empty columns
@@ -165,36 +224,51 @@ def _build_dynamic_columns(base_columns: List[tuple], data_list: List[dict]) -> 
     return active_columns
 
 
-def _build_line_item_columns(data_list: List[dict]) -> List[tuple[str, str]]:
+# Normalized names of the standard line-item concepts. When a line item carries
+# raw table headers in `extra_fields`, any header that maps to one of these is
+# already represented by a canonical column, so it is not re-added as a separate
+# "extra" column (which is what previously caused e.g. "Qty" and "Quantity" to
+# scatter values across two columns).
+_STD_ITEM_CONCEPTS = {
+    "srno", "sno", "no", "sr", "line", "description", "item", "particulars",
+    "descriptionparticulars", "product", "service", "hsnsac", "hsn", "sac",
+    "qty", "quantity", "units", "unit", "um", "uom", "unitprice", "unitrate",
+    "price", "rate", "mrp", "discount", "disc", "discamt", "discamount",
+    "taxrate", "taxamount", "tax", "gst", "vat", "cgst", "cgstrate",
+    "cgstamount", "cgstamt", "sgst", "sgstrate", "sgstamount", "sgstamt",
+    "linetotal", "total", "amount", "amt", "gross", "net", "grossworth",
+    "netprice", "netamount", "netamt", "networth", "grossamount",
+}
+
+
+def _normalize_key(s: object) -> str:
+    """Reduce a header/label to alphanumerics for concept matching."""
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def _line_item_to_row(invoice: ExtractedInvoice, item: LineItem) -> dict:
     """
-    Dynamically discover all columns in data_list and order them in the exact
-    raw insertion order of key occurrences.
+    Build one line-item row keyed by canonical column keys (so every invoice —
+    local, OCR, or LLM — uses the same schema), then merge any genuinely-extra
+    raw columns that don't correspond to a standard concept.
     """
-    if not data_list:
-        return [("source_file", "Source File"), ("invoice_number", "Invoice #")]
-        
-    cols = [("source_file", "Source File"), ("invoice_number", "Invoice #")]
-    
-    # Collect unique keys while preserving order
-    seen_keys = {"source_file", "invoice_number"}
-    ordered_keys = []
-    for d in data_list:
-        for k in d.keys():
-            if k not in seen_keys:
-                seen_keys.add(k)
-                ordered_keys.append(k)
-                
-    for k in ordered_keys:
-        cols.append((k, str(k).strip()))
-        
-    # Prune empty columns
-    active_cols = []
-    for col_key, col_label in cols:
-        is_empty = all(not str(d.get(col_key) or "").strip() for d in data_list)
-        if not is_empty:
-            active_cols.append((col_key, col_label))
-            
-    return active_cols
+    data: dict = {
+        "source_file": invoice.source_file.name,
+        "invoice_number": invoice.invoice_number or "",
+    }
+    for key, _label in LINE_ITEM_COLUMNS:
+        if key in ("source_file", "invoice_number"):
+            continue
+        val = getattr(item, key, None)
+        data[key] = val if val is not None else ""
+
+    # Merge only truly non-standard extra columns (e.g. "Salesperson").
+    for k, v in (item.extra_fields or {}).items():
+        if _normalize_key(k) in _STD_ITEM_CONCEPTS:
+            continue
+        if k not in data:
+            data[k] = v
+    return data
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -240,8 +314,9 @@ def export_to_excel(
     
     _write_header(ws_summary, dynamic_summary_cols)
 
-    for row_idx, data in enumerate(summary_data_list, start=2):
-        _write_data_row(ws_summary, row_idx, data, dynamic_summary_cols)
+    for row_idx, (data, invoice) in enumerate(zip(summary_data_list, invoices), start=2):
+        _write_data_row(ws_summary, row_idx, data, dynamic_summary_cols,
+                        confidence=invoice.extraction_confidence)
 
     _auto_column_width(ws_summary)
 
@@ -249,36 +324,15 @@ def export_to_excel(
     ws_items = wb.create_sheet("Line Items")
     ws_items.freeze_panes = "A2"
 
-    # 1. Collect all line item data dynamically preserving raw columns
-    line_item_data_list = []
-    for invoice in invoices:
-        for item in invoice.line_items:
-            data = {
-                "source_file"   : invoice.source_file.name,
-                "invoice_number": invoice.invoice_number or "",
-            }
-            if item.extra_fields:
-                data.update(item.extra_fields)
-            else:
-                data.update({
-                    "Sr. No."    : item.sr_no,
-                    "Description": item.description,
-                    "HSN/SAC"    : item.hsn_sac_code,
-                    "Qty"        : item.quantity,
-                    "Unit Price" : item.unit_price,
-                    "Disc. %"    : item.discount,
-                    "Tax Rate"   : item.tax_rate,
-                    "Tax Amount" : item.tax_amount,
-                    "CGST %"     : item.cgst_rate,
-                    "CGST Amt"   : item.cgst_amount,
-                    "SGST %"     : item.sgst_rate,
-                    "SGST Amt"   : item.sgst_amount,
-                    "Line Total" : item.line_total,
-                })
-            line_item_data_list.append(data)
+    # 1. Collect all line item data on one canonical schema (+ genuine extras)
+    line_item_data_list = [
+        _line_item_to_row(invoice, item)
+        for invoice in invoices
+        for item in invoice.line_items
+    ]
 
-    # 2. Discover raw columns order and drop empty columns
-    dynamic_item_cols = _build_line_item_columns(line_item_data_list)
+    # 2. Resolve columns (canonical labels + title-cased extras, empties pruned)
+    dynamic_item_cols = _build_dynamic_columns(LINE_ITEM_COLUMNS, line_item_data_list)
 
     _write_header(ws_items, dynamic_item_cols)
 
@@ -295,11 +349,16 @@ def export_to_excel(
         log.info("Excel workbook saved → {}", output_path)
         return output_path
     except PermissionError:
-        # If the file is open in Excel, Windows locks it. 
+        # If the file is open in Excel, Windows locks it.
         # Fallback to appending a timestamp to the filename.
         import time
         timestamp = int(time.time())
         fallback_path = output_path.with_name(f"{output_path.stem}_{timestamp}{output_path.suffix}")
-        wb.save(fallback_path)
+        try:
+            wb.save(fallback_path)
+        except OSError as e:
+            log.error("Could not save Excel workbook to '{}' or fallback '{}': {}",
+                      output_path, fallback_path, e)
+            raise
         log.warning("Original file was locked (likely open in Excel). Saved as fallback → {}", fallback_path)
         return fallback_path

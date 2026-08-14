@@ -24,10 +24,12 @@ Smart-OCR/
 │   │   ├── text_extractor.py      ← pdfplumber layout-aware extractor
 │   │   └── rasterizer.py          ← Converts scanned PDF pages to images (300 DPI)
 │   ├── ocr_engine/
-│   │   ├── field_extractor.py     ← Spatial & regex parsing
+│   │   ├── field_extractor.py     ← Line items, party details, table parsing
+│   │   ├── resolver.py            ← Scalar fields: candidate scoring + arithmetic reconciliation
 │   │   ├── llm_extractor.py       ← Google Gemini semantic extraction
 │   │   ├── preprocessor.py        ← OpenCV image preprocessing (grayscale, denoise, threshold)
-│   │   └── tesseract_runner.py    ← Tesseract OCR wrapper + confidence scoring
+│   │   ├── tesseract_runner.py    ← Tesseract OCR wrapper + confidence scoring
+│   │   └── template_engine.py     ← Layout templates
 │   ├── data_cleaner/
 │   │   └── normalizer.py          ← Cleans dates, amounts, Net N payment terms
 │   └── excel_exporter/
@@ -37,7 +39,8 @@ Smart-OCR/
 │   ├── generate_multiple_samples.py ← Synthetic PDF invoice generator
 │   ├── evaluate_accuracy.py        ← Accuracy evaluation against ground truth
 │   └── test_ocr.py                ← Standalone OCR verification script
-├── tests/                ← Week 4: Test suite
+├── tests/                ← Test suite
+│   └── golden/                    ← Hand-verified ground truth per sample invoice
 ├── docs/                 ← Documentation
 ├── Deliverables/         ← Project reports
 ├── main.py               ← Core CLI entrypoint
@@ -123,6 +126,69 @@ Input File
 | Native text PDF | ✅ pdfplumber | ❌ | No (Supported locally via regex & table parser) |
 | Scanned PDF | ✅ (text pages) | ✅ (scanned pages) | No (Supported locally via rule-based OCR table parser) |
 | Image (.jpg/.png) | ❌ | ✅ Tesseract | No (Supported locally via rule-based OCR table parser) |
+
+### How header and totals fields are resolved
+
+Scalar fields (invoice number, dates, subtotal / tax / grand total) are resolved
+by `src/ocr_engine/resolver.py` rather than by a single regex per field:
+
+1. **Line-anchored candidates** — a label binds only to a value on the same
+   line, so the "TAX INVOICE" banner can't capture text from the line below it.
+2. **Scoring** — every candidate is ranked by label specificity, so "Grand
+   Total" outranks a bare "Total" and "Sub-Total" is disqualified as a total.
+3. **Arithmetic reconciliation** — the combination where
+   `subtotal + taxes + charges == grand total` (±0.02) wins over the
+   highest-scoring individual candidates. Invoices are self-validating
+   documents, and this makes that redundancy the primary accuracy signal.
+
+Fields proven by reconciliation get confidence 1.0. Anything resolved by score
+alone is **tinted amber in the Excel export**, so review effort goes to the few
+cells that couldn't be verified rather than the whole sheet.
+
+### Measuring accuracy
+
+`tests/golden/*.json` records hand-verified values for the sample invoices.
+
+```powershell
+# Correctness report: how often the pipeline extracts the RIGHT value
+python scripts/evaluate_accuracy.py
+
+# Fill rate across the wider corpus (does NOT check correctness)
+python scripts/evaluate_accuracy.py --coverage
+```
+
+The same comparison runs in the test suite (`tests/test_golden.py`), so an
+extraction regression fails CI instead of quietly reaching a spreadsheet.
+
+#### Measured results
+
+| Corpus | Documents | Field accuracy | Line items |
+|---|---|---|---|
+| Real native-text PDFs (hand-verified) | 4 | **100%** (35/35) | 730/730 |
+| Generated PDFs, 6 layout profiles | 30 | **100%** (247/247) | 30/30 |
+| Synthetic degraded scans (OCR) | 10 | **86.8%** (79/91) | 0/10 |
+
+The OCR figure is a deliberate stress test: `synthesize_ocr_dataset.py` adds
+skew, blur and JPEG noise, yielding ~47% Tesseract confidence. At that quality
+the residual failures are characters Tesseract never recovered (the GSTIN line
+renders as `'PRD'`), not resolution logic — the money fields still score 100%
+because reconciliation repairs what the OCR garbles. Clean scans do far better.
+
+#### Sweeping many layouts
+
+The sample generator can emit its own answer key, so accuracy can be measured
+over any number of generated layouts:
+
+```powershell
+# 30 invoices across all 6 profiles, plus ground truth, reproducible
+python scripts/generate_multiple_samples.py --count 30 --seed 7 `
+    --output-dir out/gen --golden-dir out/gen_golden
+
+python scripts/evaluate_accuracy.py --golden-dir out/gen_golden
+
+# Same documents as degraded scans, to exercise the OCR path
+python scripts/synthesize_ocr_dataset.py out/gen out/gen_scanned
+```
 
 ---
 
@@ -283,6 +349,18 @@ Compares pipeline output against manually verified ground truth:
 
 ```bash
 python scripts/evaluate_accuracy.py
+```
+
+---
+
+## Running Tests
+
+The `tests/` suite covers date/amount normalization, the field extractor's
+table parsing, the Excel exporter, and the web server's security checks
+(path-traversal and API-key masking). Run it with:
+
+```bash
+venv\Scripts\python.exe -m pytest tests/ -q
 ```
 
 ---

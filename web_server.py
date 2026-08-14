@@ -11,15 +11,14 @@ Then open: http://localhost:5000
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import queue
-import sys
-import tempfile
+import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
@@ -27,24 +26,40 @@ from flask import (
     Flask,
     Response,
     jsonify,
-    redirect,
     render_template,
     request,
     send_file,
-    url_for,
 )
 from werkzeug.exceptions import HTTPException
+from werkzeug.utils import secure_filename
 from werkzeug.wrappers import Request
+
+from src.utils.logger import logger as _loguru_logger
 
 # ── App setup ─────────────────────────────────────────────────────────────────
 from dotenv import load_dotenv
 load_dotenv()
 
-Request.max_form_parts = 10000  # Allow up to 10,000 files/fields to prevent 413 on 1000+ files
+# Total upload cap advertised in the UI (keep this and the UI copy in sync).
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
+MAX_FORM_PARTS = 10000  # allow many files/fields in one multipart request
+
+Request.max_form_parts = MAX_FORM_PARTS
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
-app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024 * 1024  # 1 GB max upload
-app.config["MAX_FORM_PARTS"] = 100000  # Actually works for Flask 3.x to allow >1000 files
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+app.config["MAX_FORM_PARTS"] = MAX_FORM_PARTS
+
+# job_id is a uuid4 hex slice — validate against this before any filesystem use
+# so a crafted "../" job_id can't escape the jobs directory.
+_JOB_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def _job_dir_for(job_id: str) -> Optional[Path]:
+    """Return the on-disk directory for a validated job_id, or None if invalid."""
+    if not _JOB_ID_RE.match(job_id or ""):
+        return None
+    return JOBS_DIR / job_id
 
 @app.after_request
 def add_header(response):
@@ -90,44 +105,36 @@ def save_settings(settings: dict) -> None:
 
 # ── Log capture ───────────────────────────────────────────────────────────────
 
-class QueueLogCapture:
-    """
-    Redirects stdout/stderr to a thread-safe queue so the SSE endpoint
-    can stream them to the browser in real time.
-    """
+_LEVEL_MAP = {
+    "TRACE": "info", "DEBUG": "info", "INFO": "info", "SUCCESS": "success",
+    "WARNING": "warn", "ERROR": "error", "CRITICAL": "error",
+}
 
-    def __init__(self, log_q: queue.Queue):
-        self._q = log_q
-        self._orig_stdout = None
-        self._orig_stderr = None
 
-    def write(self, text: str):
-        text = text.strip()
-        if not text:
+def _add_job_log_sink(job_id: str, log_q: queue.Queue) -> int:
+    """
+    Add a loguru sink that forwards this job's pipeline log records to the job's
+    queue so they stream to the browser's live console.
+
+    Unlike the old process-global stdout/stderr swap, this does not mutate shared
+    interpreter state, so concurrent jobs cannot corrupt each other's streams.
+    Records are scoped to this job via the contextualized ``job_id`` (see
+    ``_run_job``); each job's sink only accepts its own records.
+    """
+    def _sink(message) -> None:
+        record = message.record
+        if record["extra"].get("web_job_id") != job_id:
             return
-        level = "info"
-        lower = text.lower()
-        if any(k in lower for k in ("error", "failed", "exception", "traceback")):
-            level = "error"
-        elif any(k in lower for k in ("warning", "warn", "skipped")):
-            level = "warn"
-        elif any(k in lower for k in ("done", "ok", "success", "complete", "saved", "exported")):
-            level = "success"
-        self._q.put({"type": "log", "level": level, "text": text})
+        level = _LEVEL_MAP.get(record["level"].name, "info")
+        log_q.put({"type": "log", "level": level, "text": record["message"]})
 
-    def flush(self):
-        pass
-
-    def __enter__(self):
-        self._orig_stdout = sys.stdout
-        self._orig_stderr = sys.stderr
-        sys.stdout = self
-        sys.stderr = self
-        return self
-
-    def __exit__(self, *_):
-        sys.stdout = self._orig_stdout
-        sys.stderr = self._orig_stderr
+    return _loguru_logger.add(
+        _sink,
+        level="INFO",
+        format="{message}",
+        filter=lambda r: r["extra"].get("web_job_id") == job_id,
+        enqueue=True,
+    )
 
 
 # ── Background processing ─────────────────────────────────────────────────────
@@ -160,27 +167,55 @@ def _run_job(job_id: str, file_paths: list[Path], settings: dict):
             "pct": round(current / total * 100),
         })
 
-    emit(f"🚀 Starting pipeline — {total} file(s), mode={extractor_mode}", "info")
-    
+    parallel = bool(settings.get("parallel"))
+    workers = max(1, int(settings.get("workers", 4) or 4))
+    mode_label = f"{extractor_mode}, {'parallel x' + str(workers) if parallel and total > 1 else 'sequential'}"
+    emit(f"🚀 Starting pipeline — {total} file(s), mode={mode_label}", "info")
+
     invoices = []
     errors = 0
-    log_capture = QueueLogCapture(log_q)
+    done = 0
+    sink_id = _add_job_log_sink(job_id, log_q)
 
-    for i, fp in enumerate(file_paths, start=1):
-        progress(i - 1, total, fp.name)
-        emit(f"Processing file {i}/{total}: {fp.name}", "info")
-        try:
-            with log_capture:
-                result = process_file(fp, extractor_mode=extractor_mode)
-            if result:
-                invoices.append(result)
-                emit(f"✅ OK — {fp.name}", "success")
-            else:
-                errors += 1
-                emit(f"⚠️ SKIP — {fp.name}: no data extracted", "warn")
-        except Exception as exc:
+    def _process_one(fp: Path):
+        # Set the job-scoped context inside the worker thread so the loguru sink
+        # (and its filter) captures this job's pipeline logs even under the pool.
+        with _loguru_logger.contextualize(web_job_id=job_id):
+            return process_file(fp, extractor_mode=extractor_mode)
+
+    def _record(fp: Path, result, exc: Exception | None):
+        nonlocal invoices, errors, done
+        done += 1
+        if exc is not None:
             errors += 1
             emit(f"❌ ERROR — {fp.name}: {exc}", "error")
+        elif result:
+            invoices.append(result)
+            emit(f"✅ OK — {fp.name}", "success")
+        else:
+            errors += 1
+            emit(f"⚠️ SKIP — {fp.name}: no data extracted", "warn")
+        progress(done, total, fp.name)
+
+    try:
+        if parallel and total > 1:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(_process_one, fp): fp for fp in file_paths}
+                for future in as_completed(futures):
+                    fp = futures[future]
+                    try:
+                        _record(fp, future.result(), None)
+                    except Exception as exc:  # noqa: BLE001
+                        _record(fp, None, exc)
+        else:
+            for i, fp in enumerate(file_paths, start=1):
+                emit(f"Processing file {i}/{total}: {fp.name}", "info")
+                try:
+                    _record(fp, _process_one(fp), None)
+                except Exception as exc:  # noqa: BLE001
+                    _record(fp, None, exc)
+    finally:
+        _loguru_logger.remove(sink_id)
 
     progress(total, total, "")
     emit(f"Pipeline complete: {len(invoices)}/{total} invoices extracted", "success")
@@ -219,8 +254,7 @@ def _run_job(job_id: str, file_paths: list[Path], settings: dict):
             job_out_dir = JOBS_DIR / job_id
             job_out_dir.mkdir(parents=True, exist_ok=True)
             excel_path = job_out_dir / "invoices.xlsx"
-            with log_capture:
-                export_to_excel(invoices, output_path=excel_path)
+            export_to_excel(invoices, output_path=excel_path)
             excel_size_kb = excel_path.stat().st_size // 1024
             emit(f"📊 Excel report ready ({excel_size_kb} KB)", "success")
         except Exception as exc:
@@ -258,10 +292,12 @@ from werkzeug.exceptions import HTTPException
 
 @app.errorhandler(Exception)
 def handle_error(e):
-    code = 500
     if isinstance(e, HTTPException):
-        code = e.code
-    return jsonify({"error": str(e)}), code
+        # HTTP errors carry safe, user-facing descriptions.
+        return jsonify({"error": e.description}), e.code
+    # Don't leak internal exception details (paths, stack info) to the client.
+    _loguru_logger.opt(exception=e).error("Unhandled request error")
+    return jsonify({"error": "Internal server error"}), 500
 
 @app.route("/")
 def index():
@@ -288,16 +324,27 @@ def api_process():
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save uploaded files to job directory
+    # Save uploaded files to job directory. secure_filename strips any path
+    # components so a crafted filename like "..\..\web_server.py" cannot escape
+    # the job directory (which would otherwise be arbitrary file write / RCE).
+    ALLOWED_EXTS = {".pdf", ".png", ".jpg", ".jpeg"}
     saved_paths = []
+    job_dir_resolved = job_dir.resolve()
     for uf in files:
-        if uf.filename:
-            dest = job_dir / uf.filename
-            uf.save(str(dest))
-            saved_paths.append(dest)
+        if not uf.filename:
+            continue
+        safe_name = secure_filename(uf.filename)
+        if not safe_name or Path(safe_name).suffix.lower() not in ALLOWED_EXTS:
+            continue
+        dest = (job_dir / safe_name).resolve()
+        # Defense in depth: confirm the resolved path stays inside the job dir.
+        if not str(dest).startswith(str(job_dir_resolved)):
+            continue
+        uf.save(str(dest))
+        saved_paths.append(dest)
 
     if not saved_paths:
-        return jsonify({"error": "No valid files saved"}), 400
+        return jsonify({"error": "No valid files saved (PDF/PNG/JPG only)"}), 400
 
     log_q: queue.Queue = queue.Queue()
     with _jobs_lock:
@@ -324,7 +371,7 @@ def api_process():
 @app.route("/api/stream/<job_id>")
 def api_stream(job_id: str):
     """SSE endpoint that streams live log lines and progress for a job."""
-    if job_id not in _jobs:
+    if _job_dir_for(job_id) is None or job_id not in _jobs:
         return jsonify({"error": "Job not found"}), 404
 
     def generate():
@@ -355,6 +402,9 @@ def api_stream(job_id: str):
 @app.route("/api/results/<job_id>")
 def api_results(job_id: str):
     """Return the full results JSON for a completed job."""
+    job_path = _job_dir_for(job_id)
+    if job_path is None:
+        return jsonify({"error": "Job not found"}), 404
     # Try in-memory first
     if job_id in _jobs:
         job = _jobs[job_id]
@@ -381,11 +431,14 @@ def api_results(job_id: str):
 @app.route("/api/download/<job_id>")
 def api_download(job_id: str):
     """Serve the Excel file for a completed job."""
+    job_path = _job_dir_for(job_id)
+    if job_path is None:
+        return jsonify({"error": "Job not found"}), 404
     excel_path = None
     if job_id in _jobs:
         excel_path = _jobs[job_id].get("excel_path")
     if not excel_path:
-        excel_path = str(JOBS_DIR / job_id / "invoices.xlsx")
+        excel_path = str(job_path / "invoices.xlsx")
     p = Path(excel_path)
     if not p.exists():
         return jsonify({"error": "Excel file not found"}), 404
@@ -459,14 +512,11 @@ def api_history():
 @app.route("/api/settings", methods=["GET"])
 def api_get_settings():
     settings = load_settings()
-    # Mask API key
+    # Never return any bytes of the real key — even a prefix leaks secret material.
     masked = dict(settings)
-    if masked.get("gemini_api_key"):
-        key = masked["gemini_api_key"]
-        masked["gemini_api_key"] = key[:8] + "•" * (len(key) - 8) if len(key) > 8 else "•" * len(key)
-        masked["has_api_key"] = True
-    else:
-        masked["has_api_key"] = False
+    has_key = bool(masked.get("gemini_api_key"))
+    masked["gemini_api_key"] = "" if not has_key else "•" * 12
+    masked["has_api_key"] = has_key
     return jsonify(masked)
 
 
@@ -494,20 +544,29 @@ def api_test_connection():
     if not key:
         return jsonify({"ok": False, "message": "No API key configured"})
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=key)
-        # Minimal test — list models
-        list(genai.list_models())
+        # Use the same SDK the pipeline uses (google-genai), not the legacy
+        # google.generativeai package which isn't installed.
+        from google import genai
+        client = genai.Client(api_key=key)
+        model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        client.models.generate_content(model=model, contents="ping")
         return jsonify({"ok": True, "message": "Gemini API connected ✅"})
     except Exception as exc:
-        return jsonify({"ok": False, "message": str(exc)})
+        # Surface a short, first-line message only.
+        msg = str(exc).splitlines()[0][:200]
+        return jsonify({"ok": False, "message": f"Connection failed: {msg}"})
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    # Bind to localhost by default. This app has no authentication and accepts
+    # file uploads, so it must not be exposed to the network unless the operator
+    # explicitly opts in via SMARTOCR_HOST (e.g. 0.0.0.0 behind a trusted proxy).
+    host = os.environ.get("SMARTOCR_HOST", "127.0.0.1")
+    port = int(os.environ.get("SMARTOCR_PORT", "5000"))
     print("=" * 55)
     print("  Smart-OCR Web Server")
-    print("  Open: http://localhost:5000")
+    print(f"  Open: http://{'localhost' if host == '127.0.0.1' else host}:{port}")
     print("=" * 55)
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    app.run(host=host, port=port, debug=False, threaded=True)
